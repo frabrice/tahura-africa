@@ -1,5 +1,6 @@
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+import { supabase } from './supabase';
 
 interface NotifyMessageParams {
   conversation_id: string;
@@ -18,7 +19,8 @@ export async function notifyMessage(params: NotifyMessageParams): Promise<void> 
     await fetch(`${SUPABASE_URL}/functions/v1/notify-message`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        // The server works out who is writing from this login.
+        Authorization: `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || SUPABASE_ANON_KEY}`,
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(params),

@@ -445,7 +445,7 @@ export function BookingDrawer({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${anonKey}`,
+          'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}`,
         },
         body: JSON.stringify({
           booking_id: bookingId,
@@ -492,7 +492,7 @@ export function BookingDrawer({
 
       const res = await fetch(`${supabaseUrl}/functions/v1/flutterwave-create-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bookingId,
           booking_ref: bookingRef,
@@ -540,12 +540,9 @@ export function BookingDrawer({
       recipient_name: traveler?.full_name || '',
       data: emailData,
     });
-    if (hostId) {
-      supabase.from('partner_hosts').select('email, name').eq('id', hostId).maybeSingle().then(({ data: hostData }) => {
-        if (hostData?.email) {
-          sendEmail({ template: 'new_booking_host', recipient_email: hostData.email, recipient_name: hostData.name || '', data: emailData });
-        }
-      });
+    if (hostId && bookingId) {
+      // The server looks up the host's address from the booking.
+      sendEmail({ template: 'new_booking_host', booking_id: bookingId, recipient_role: 'host', data: emailData });
     }
   };
 
@@ -567,7 +564,7 @@ export function BookingDrawer({
       const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
       const res = await fetch(`${supabaseUrl}/functions/v1/intouch-request-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bookingId,
           booking_ref: bookingRef,

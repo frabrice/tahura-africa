@@ -1,96 +1,61 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { createClient } from "npm:@supabase/supabase-js@2.57.4";
+import { admin, clientIp, json, preflight, serverError, tooMany, underLimit } from "../_shared/security.ts";
+import { intouchStatus } from "../_shared/intouch.ts";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+// InTouch calls this when a mobile-money payment finishes. Deploy with
+// --no-verify-jwt (InTouch has no Supabase login). The body is only a hint:
+// the outcome is always asked from InTouch's own status API, and the amount
+// was fixed by the server when the payment started. Safe to call many times.
 
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
-
-// InTouch may POST either JSON or url-encoded form data.
 async function parseBody(req: Request): Promise<Record<string, string>> {
-  const ct = req.headers.get("content-type") || "";
+  const text = await req.text();
   try {
-    if (ct.includes("application/json")) {
-      return await req.json();
-    }
-    const text = await req.text();
-    const params = new URLSearchParams(text);
+    if (text.trim().startsWith("{")) return JSON.parse(text);
     const obj: Record<string, string> = {};
-    params.forEach((v, k) => (obj[k] = v));
-    // Some callbacks arrive as JSON without the header — try that too.
-    if (Object.keys(obj).length === 0 && text.trim().startsWith("{")) {
-      return JSON.parse(text);
-    }
+    new URLSearchParams(text).forEach((v, k) => (obj[k] = v));
     return obj;
   } catch {
     return {};
   }
 }
 
+const ack = (req: Request) => json(req, { message: "success", success: true, request_id: "" });
+
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
-  }
+  const pre = preflight(req);
+  if (pre) return pre;
+  if (req.method !== "POST") return json(req, { error: "Use POST" }, 405);
 
   try {
+    if (!(await underLimit(`intouch-callback:${clientIp(req)}`, 120, 60))) return tooMany(req);
+
     const body = await parseBody(req);
     const requestId = String(body.requesttransactionid || body.requestTransactionId || "");
-    const transactionId = body.transactionid || body.transactionId || null;
-    const responseCode = String(body.responsecode ?? body.responseCode ?? "");
-    const statusText = String(body.status || body.statusdesc || "");
+    if (!requestId) return json(req, { message: "missing requesttransactionid", success: false }, 400);
 
-    if (!requestId) {
-      return new Response(JSON.stringify({ message: "missing requesttransactionid", success: false }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
+    const { data: payment } = await admin.from("payments")
+      .select("id, amount, currency, status, intouch_transaction_id")
+      .eq("intouch_request_id", requestId).maybeSingle();
+    // Unknown or already settled: acknowledge and change nothing.
+    if (!payment || payment.status !== "pending") return ack(req);
+
+    const hintedTx = body.transactionid || body.transactionId || payment.intouch_transaction_id || null;
+    const { outcome, transactionId } = await intouchStatus(requestId, hintedTx ? String(hintedTx) : null);
+
+    if (outcome === "success") {
+      // InTouch only ever charged the amount the server asked for.
+      await admin.rpc("fn_settle_payment", {
+        p_payment_id: payment.id,
+        p_provider_tx: transactionId,
+        p_paid_amount: Number(payment.amount),
+        p_paid_currency: payment.currency,
       });
+    } else if (outcome === "failed") {
+      await admin.rpc("fn_fail_payment", { p_payment_id: payment.id, p_status: "failed" });
     }
-
-    // InTouch success indicators: responsecode 01 / 2001, or a "success" status.
-    const isSuccess = ["01", "2001"].includes(responseCode) || /success/i.test(statusText);
-    const isFailure = !isSuccess && (/fail|declin|cancel|insufficient|invalid/i.test(statusText) || (!!responseCode && responseCode !== "1000"));
-
-    const { data: payment } = await supabase
-      .from("payments")
-      .select("id, booking_id")
-      .eq("intouch_request_id", requestId)
-      .maybeSingle();
-
-    if (payment) {
-      if (isSuccess) {
-        await supabase
-          .from("payments")
-          .update({ status: "completed", intouch_transaction_id: transactionId ? String(transactionId) : null, updated_at: new Date().toISOString() })
-          .eq("id", payment.id);
-        if (payment.booking_id) {
-          await supabase.from("bookings").update({ payment_status: "paid", status: "confirmed" }).eq("id", payment.booking_id);
-        }
-      } else if (isFailure) {
-        await supabase
-          .from("payments")
-          .update({ status: "failed", updated_at: new Date().toISOString() })
-          .eq("id", payment.id);
-        if (payment.booking_id) {
-          await supabase.from("bookings").update({ payment_status: "failed" }).eq("id", payment.booking_id);
-        }
-      }
-      // responsecode 1000 (still pending) → leave as-is.
-    }
-
-    // Acknowledge to InTouch.
-    return new Response(
-      JSON.stringify({ message: "success", success: true, request_id: requestId }),
-      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
-  } catch (err: any) {
-    return new Response(
-      JSON.stringify({ message: err?.message || "error", success: false }),
-      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    // pending / unknown: leave it; InTouch calls again or the traveler checks again.
+    return ack(req);
+  } catch (err) {
+    return serverError(req, "intouch-callback", err);
   }
 });

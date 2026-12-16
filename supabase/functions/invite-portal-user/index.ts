@@ -1,4 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { withCors } from "../_shared/security.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { originFromRequest } from "../_shared/origins.ts";
 
@@ -43,7 +44,7 @@ async function generateUserIdCode(admin: ReturnType<typeof createClient>, portal
   return `${prefix}${String(next).padStart(6, "0")}`;
 }
 
-Deno.serve(async (req: Request) => {
+Deno.serve(withCors(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -157,4 +158,4 @@ Deno.serve(async (req: Request) => {
   } catch (err) {
     return json({ error: "server_error", message: (err as Error).message || "Unexpected error." }, 500);
   }
-});
+}));

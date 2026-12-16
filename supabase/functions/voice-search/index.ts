@@ -1,11 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+import { clientIp, corsHeaders as cors, preflight, tooMany, underLimit } from "../_shared/security.ts";
 
 const ANTHROPIC_API_KEY = Deno.env.get("ANTHROPIC_API_KEY") || "";
 const MODEL = "claude-haiku-4-5-20251001";
@@ -49,12 +43,18 @@ const PARSE_TOOL = {
 };
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
-  }
+  const pre = preflight(req);
+  if (pre) return pre;
+  const corsHeaders = cors(req);
 
   try {
+    // Each search costs an AI call: 20 an hour per visitor, short questions only.
+    if (!(await underLimit(`voice-search:${clientIp(req)}`, 20, 3600))) return tooMany(req);
     const { transcript } = await req.json();
+    if (typeof transcript === "string" && transcript.length > 500) {
+      return new Response(JSON.stringify({ error: "Please keep your search short" }), {
+        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
 
     if (!transcript || typeof transcript !== "string") {
       return new Response(
@@ -91,7 +91,7 @@ Deno.serve(async (req: Request) => {
     if (!res.ok) {
       const errBody = await res.text();
       return new Response(
-        JSON.stringify({ error: `Anthropic API error: ${res.status} - ${errBody}` }),
+        (console.error("voice-search anthropic", res.status, errBody), JSON.stringify({ error: "Voice search is busy. Please try again." })),
         { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
@@ -112,7 +112,7 @@ Deno.serve(async (req: Request) => {
     );
   } catch (err: any) {
     return new Response(
-      JSON.stringify({ error: err.message || "Internal server error" }),
+      JSON.stringify({ error: "Internal server error" }),
       { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   }

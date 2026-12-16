@@ -1,4 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { withCors } from "../_shared/security.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { originFromRequest } from "../_shared/origins.ts";
 
@@ -27,7 +28,7 @@ const APP_URL = Deno.env.get("APP_URL") || "https://tahuraafrica.com";
 // ops-or-owner. All email content is read from the database with the
 // service role, never from the request body, so a caller can't spoof
 // an email to an arbitrary address or with arbitrary content.
-Deno.serve(async (req: Request) => {
+Deno.serve(withCors(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -84,4 +85,4 @@ Deno.serve(async (req: Request) => {
   } catch (err: any) {
     return json({ error: "internal_error", message: err?.message || "Internal server error" }, 500);
   }
-});
+}));

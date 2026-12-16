@@ -1,19 +1,8 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { originFromRequest, safeSiteUrl } from "../_shared/origins.ts";
-import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers":
-    "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+import { admin as supabase, clientIp, getCaller, json, preflight, tooMany, underLimit } from "../_shared/security.ts";
 
 const RESEND_API_KEY = Deno.env.get("RESEND_API_KEY") || "";
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
 
 const BRAND = {
   name: "Tahura Africa",
@@ -934,7 +923,7 @@ function newApplicationAdmin(data: Record<string, any>): { subject: string; html
       ${subtext(`<strong>${data.full_name}</strong> just applied to become a ${roleLabel} on Tahura Africa.`)}
     </div>
     ${detailsCard(rows)}
-    ${data.review_link ? ctaButton("Review in Operations", data.review_link) : ""}
+    ${ctaButton("Review in Operations", data.review_link || `${data.site_url || BRAND.website}/operations`)}
     ${signoff()}
   `;
   return { subject, html: baseLayout(subject, subject, content) };
@@ -1064,58 +1053,120 @@ async function logEmail(
   }
 }
 
-Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
+// ---------------------------------------------------------------------------
+// Who may send what (security clean-up, Dec 2026)
+//  - Other Tahura functions (service role): any template, attachments, links.
+//  - Operations: any template except the account and invite ones.
+//  - Everyone else (the website): only the templates below, only to people
+//    Tahura already knows, with every value escaped, and with request limits.
+//    Booking emails to a host or guide name the booking and a role, and the
+//    address is looked up here, never sent by the browser.
+// ---------------------------------------------------------------------------
+const SERVICE_ONLY = new Set(["portal_invite", "account_created", "host_account_created", "guide_account_created",
+  "government_account_created", "account_deactivated", "support_ticket_closed", "new_message", "booking_reminder"]);
+const PUBLIC_TEMPLATES = new Set(["welcome_traveler", "booking_confirmation_traveler", "new_booking_host", "new_booking_guide",
+  "booking_cancelled", "review_received_host", "review_received_guide", "traveler_review_received",
+  "support_ticket_confirmation", "application_received", "application_received_admin"]);
+
+function escapeHtml(v: string): string {
+  return v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+function escapeDeep(v: unknown): unknown {
+  if (typeof v === "string") return escapeHtml(v.slice(0, 5000));
+  if (Array.isArray(v)) return v.slice(0, 100).map(escapeDeep);
+  if (v && typeof v === "object") {
+    return Object.fromEntries(Object.entries(v as Record<string, unknown>).slice(0, 100).map(([k, x]) => [k, escapeDeep(x)]));
   }
+  return v;
+}
+function withoutLinks(data: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(data || {}).filter(([k]) => !/link|token|password|url/i.test(k)));
+}
+
+async function isKnownEmail(email: string): Promise<boolean> {
+  const e = email.trim().toLowerCase();
+  if (e === BRAND.email1.toLowerCase() || e === BRAND.email2.toLowerCase()) return true;
+  const { data } = await supabase.rpc("fn_is_known_email", { p_email: e });
+  return data === true;
+}
+
+/** The address for a role on a booking (booking emails from the website). */
+async function bookingRecipient(bookingId: string, role: string, callerId: string | null):
+  Promise<{ email: string; name: string } | null> {
+  if (!/^[0-9a-f-]{36}$/i.test(bookingId)) return null;
+  const { data: b } = await supabase.from("bookings")
+    .select("traveler_id, traveler_email, traveler_name, host_id, guide_id, created_at").eq("id", bookingId).maybeSingle();
+  if (!b) return null;
+  // The website may only email about its own booking: the traveler's, or a guest booking made in the last 2 hours.
+  const mine = b.traveler_id ? b.traveler_id === callerId : Date.now() - new Date(b.created_at).getTime() < 2 * 3600_000;
+  if (!mine) return null;
+  if (role === "traveler") return b.traveler_email ? { email: b.traveler_email, name: b.traveler_name || "" } : null;
+  if (role === "host" && b.host_id) {
+    const { data: h } = await supabase.from("partner_hosts").select("email, name").eq("id", b.host_id).maybeSingle();
+    return h?.email ? { email: h.email, name: h.name || "" } : null;
+  }
+  if (role === "guide" && b.guide_id) {
+    const { data: g } = await supabase.from("guides").select("email, name").eq("id", b.guide_id).maybeSingle();
+    return g?.email ? { email: g.email, name: g.name || "" } : null;
+  }
+  return null;
+}
+
+Deno.serve(async (req: Request) => {
+  const pre = preflight(req);
+  if (pre) return pre;
+  if (req.method !== "POST") return json(req, { error: "Use POST" }, 405);
 
   try {
-    const { template, recipient_email, recipient_name, data, attachments } = await req.json();
-
-    if (!template || !recipient_email) {
-      return new Response(
-        JSON.stringify({ error: "Missing required fields: template, recipient_email" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
-    }
+    const body = await req.json().catch(() => ({}));
+    const { template, data, attachments, booking_id, recipient_role } = body;
+    let recipientEmail: string = String(body.recipient_email || "").trim();
+    let recipientName: string = String(body.recipient_name || "").slice(0, 120);
 
     const templateFn = TEMPLATES[template];
-    if (!templateFn) {
-      return new Response(
-        JSON.stringify({ error: `Unknown template: ${template}` }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+    if (!template || !templateFn) return json(req, { error: "Unknown template", code: "bad_template" }, 400);
+
+    const caller = await getCaller(req);
+    let safeData: Record<string, unknown> = (data && typeof data === "object") ? data : {};
+
+    if (!caller.isService) {
+      if (attachments) return json(req, { error: "Attachments are not allowed", code: "forbidden" }, 403);
+      if (SERVICE_ONLY.has(template)) return json(req, { error: "Not allowed", code: "forbidden" }, 403);
+      if (!caller.isOps) {
+        if (!PUBLIC_TEMPLATES.has(template)) return json(req, { error: "Not allowed", code: "forbidden" }, 403);
+        if (!(await underLimit(`send-email:ip:${clientIp(req)}`, 15, 3600))) return tooMany(req);
+        if (caller.userId && !(await underLimit(`send-email:user:${caller.userId}`, 30, 3600))) return tooMany(req);
+      }
+      if (booking_id && recipient_role) {
+        const r = await bookingRecipient(String(booking_id), String(recipient_role), caller.userId);
+        if (!r) return json(req, { error: "Not allowed", code: "forbidden" }, 403);
+        recipientEmail = r.email;
+        recipientName = r.name;
+      }
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) return json(req, { error: "Missing recipient", code: "bad_recipient" }, 400);
+      if (!caller.isOps && !(await isKnownEmail(recipientEmail))) {
+        return json(req, { error: "Not allowed", code: "forbidden" }, 403);
+      }
+      if (!(await underLimit(`send-email:to:${recipientEmail.toLowerCase()}`, 10, 3600))) return tooMany(req);
+      safeData = escapeDeep(withoutLinks(safeData)) as Record<string, unknown>;
+    } else if (!recipientEmail) {
+      return json(req, { error: "Missing recipient", code: "bad_recipient" }, 400);
     }
 
-    const siteUrl = safeSiteUrl(data?.site_url, originFromRequest(req, BRAND.website));
-    const { subject, html } = templateFn({ ...(data || {}), site_url: siteUrl });
-    const result = await sendEmail(recipient_email, subject, html, attachments);
+    const siteUrl = safeSiteUrl((data as Record<string, unknown>)?.site_url, originFromRequest(req, BRAND.website));
+    const { subject, html } = templateFn({ ...safeData, site_url: siteUrl });
+    const result = await sendEmail(recipientEmail, subject, html, caller.isService ? attachments : undefined);
 
-    await logEmail(
-      recipient_email,
-      recipient_name || "",
-      template,
-      subject,
-      result.success ? "sent" : "failed",
-      result.error,
-      data
-    );
+    await logEmail(recipientEmail, recipientName, template, subject, result.success ? "sent" : "failed",
+      result.error, withoutLinks(safeData));
 
     if (!result.success) {
-      return new Response(
-        JSON.stringify({ error: result.error }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      console.error("send-email resend", result.error);
+      return json(req, { error: "The email could not be sent", code: "provider_error" }, 502);
     }
-
-    return new Response(
-      JSON.stringify({ success: true, subject }),
-      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    return json(req, { success: true, subject });
   } catch (err: any) {
-    return new Response(
-      JSON.stringify({ error: err.message || "Internal server error" }),
-      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    console.error("send-email", err?.message);
+    return json(req, { error: "Internal server error" }, 500);
   }
 });

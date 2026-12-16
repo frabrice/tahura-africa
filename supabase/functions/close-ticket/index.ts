@@ -1,24 +1,23 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
+import { admin, corsHeaders as cors, getCaller, json as jsonRes, preflight } from "../_shared/security.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
 const APP_URL = Deno.env.get("APP_URL") || "https://www.tahuraafrica.com";
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+const supabase = admin;
+// Shared with the Vercel /api/ticket-transcript-pdf function, so only this function can make transcripts.
+const TRANSCRIPT_PDF_SECRET = Deno.env.get("TRANSCRIPT_PDF_SECRET") || "";
 
 Deno.serve(async (req: Request) => {
-  if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: corsHeaders });
-  }
+  const pre = preflight(req);
+  if (pre) return pre;
+  const corsHeaders = cors(req);
 
   try {
+    // Only Operations close tickets.
+    const caller = await getCaller(req);
+    if (!caller.isOps) return jsonRes(req, { error: "Not allowed" }, 403);
     const { ticket_id } = await req.json();
     if (!ticket_id) {
       return new Response(JSON.stringify({ error: "Missing ticket_id" }), {
@@ -52,7 +51,7 @@ Deno.serve(async (req: Request) => {
     try {
       const pdfRes = await fetch(`${APP_URL}/api/ticket-transcript-pdf`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", "X-Transcript-Secret": TRANSCRIPT_PDF_SECRET },
         body: JSON.stringify({ ticket, messages: messages || [] }),
       });
       if (pdfRes.ok) {
@@ -83,7 +82,8 @@ Deno.serve(async (req: Request) => {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });
   } catch (err: any) {
-    return new Response(JSON.stringify({ error: err.message || "Unknown error" }), {
+    console.error("close-ticket", err?.message);
+    return new Response(JSON.stringify({ error: "Internal server error" }), {
       status: 500,
       headers: { ...corsHeaders, "Content-Type": "application/json" },
     });

@@ -1,25 +1,18 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { createClient } from "npm:@supabase/supabase-js@2";
+import { admin, clientIp, corsHeaders as cors, getCaller, preflight, tooMany, underLimit, usdToRwf } from "../_shared/security.ts";
 
-const corsHeaders = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
-};
-
-const SUPABASE_URL = Deno.env.get("SUPABASE_URL") || "";
-const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
-const RWF_TO_USD_RATE = 1300;
-
-const admin = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY);
+let currentReq: Request;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
 }
 
 function json(body: unknown, status = 200) {
-  return new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+  return new Response(JSON.stringify(body), { status, headers: { ...cors(currentReq), "Content-Type": "application/json" } });
 }
+
+const isUuid = (v: unknown) => typeof v === "string" && /^[0-9a-f-]{36}$/i.test(v);
+const clip = (v: unknown, n: number) => String(v ?? "").slice(0, n);
 
 function toRad(v: number): number {
   return (v * Math.PI) / 180;
@@ -60,10 +53,15 @@ function surgeMultiplier(surgeRules: any): number {
 }
 
 Deno.serve(async (req) => {
-  if (req.method === "OPTIONS") return new Response(null, { status: 200, headers: corsHeaders });
+  currentReq = req;
+  const pre = preflight(req);
+  if (pre) return pre;
+  if (req.method !== "POST") return json({ error: "Use POST" }, 405);
 
   try {
-    const body = await req.json();
+    if (!(await underLimit(`create-booking:${clientIp(req)}`, 20, 60))) return tooMany(req);
+    const RWF_TO_USD_RATE = await usdToRwf();
+    const body = await req.json().catch(() => ({}));
     const {
       booking_type: requestedBookingType,
       item_id,
@@ -85,17 +83,25 @@ Deno.serve(async (req) => {
     if (!guests || !booking_date) {
       return json({ error: "Missing required fields: guests, booking_date" }, 400);
     }
+    // Whole number of people, at least one.
+    if (!Number.isInteger(guests) || guests < 1 || guests > 50) {
+      return json({ error: "guests must be a whole number from 1 to 50" }, 400);
+    }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(booking_date)) || String(booking_date) < new Date().toISOString().slice(0, 10)) {
+      return json({ error: "booking_date must be today or later (YYYY-MM-DD)" }, 400);
+    }
+    if (duration_days != null && (!Number.isInteger(duration_days) || duration_days < 1 || duration_days > 60)) {
+      return json({ error: "duration_days must be a whole number from 1 to 60" }, 400);
+    }
+    for (const [k, v] of Object.entries({ item_id, guide_id, host_id, custom_quote_id })) {
+      if (v != null && v !== "" && !isUuid(v)) return json({ error: `${k} is not valid` }, 400);
+    }
 
     // Determine the real traveler_id from the caller's own session, never
     // from anything the client claims — a guest checkout (anon key only)
     // gets traveler_id: null, exactly like today.
-    let travelerId: string | null = null;
-    const authHeader = req.headers.get("Authorization") || "";
-    const token = authHeader.replace(/^Bearer\s+/i, "");
-    if (token) {
-      const { data: userData } = await admin.auth.getUser(token);
-      if (userData?.user) travelerId = userData.user.id;
-    }
+    const caller = await getCaller(req);
+    const travelerId: string | null = caller.isService ? null : caller.userId;
 
     // Live commission rate — read fresh every time, never hardcoded, so
     // changing system_rules takes effect immediately with no deploy.
@@ -124,10 +130,13 @@ Deno.serve(async (req) => {
     if (custom_quote_id) {
       const { data: quote, error: quoteErr } = await admin
         .from("custom_quotes")
-        .select("quote_type, title, client_total, partner_id, host_id, guide_id")
+        .select("quote_type, title, client_total, partner_id, host_id, guide_id, status, valid_until, resulting_booking_id")
         .eq("id", custom_quote_id)
         .maybeSingle();
       if (quoteErr || !quote) return json({ error: "Quote not found" }, 404);
+      // Only a quote the partner, host or guide has sent, still valid and not yet booked.
+      if (quote.status !== "sent" || quote.resulting_booking_id) return json({ error: "This quote can no longer be booked" }, 409);
+      if (quote.valid_until && new Date(quote.valid_until).getTime() < Date.now()) return json({ error: "This quote has expired" }, 409);
 
       bookingType = quote.quote_type;
       itemTitle = quote.title;
@@ -172,8 +181,9 @@ Deno.serve(async (req) => {
       const programsSubtotal = programRowsForInsert.reduce((sum, p) => sum + p.price_snapshot * Number(guests), 0);
 
       if (resolvedGuideId) {
-        const { data: guide } = await admin.from("guides").select("id, name, tip").eq("id", resolvedGuideId).maybeSingle();
+        const { data: guide } = await admin.from("guides").select("id, name, tip, portal_user_id").eq("id", resolvedGuideId).maybeSingle();
         if (!guide) return json({ error: "Selected guide not found" }, 400);
+        if (guide.portal_user_id !== item_id) return json({ error: "This guide does not work at this attraction" }, 400);
         guideName = guide.name;
         tipAmount = Number(guide.tip || 0);
       }
@@ -201,9 +211,20 @@ Deno.serve(async (req) => {
       // Host implies partner — re-derive server-side rather than trust the
       // client's resolved partner id, same invariant the rest of the app
       // already enforces (HostPicker never lets partner be set independently).
+      // The host is the listing's own host; another host is accepted only when
+      // they belong to the listing's partner. Never anyone else.
+      resolvedGuideId = null;
+      if (listing.host_id) {
+        resolvedHostId = listing.host_id;
+      } else if (resolvedHostId) {
+        const { data: hostRow } = await admin.from("partner_hosts").select("partner_id, status").eq("id", resolvedHostId).maybeSingle();
+        if (!hostRow || hostRow.status !== "active" || !listing.partner_id || hostRow.partner_id !== listing.partner_id) {
+          return json({ error: "This host does not offer this listing" }, 400);
+        }
+      }
       if (resolvedHostId) {
         const { data: hostRow } = await admin.from("partner_hosts").select("partner_id").eq("id", resolvedHostId).maybeSingle();
-        partnerId = hostRow?.partner_id ?? null;
+        partnerId = hostRow?.partner_id ?? listing.partner_id ?? null;
       } else {
         partnerId = listing.partner_id;
       }
@@ -250,16 +271,18 @@ Deno.serve(async (req) => {
     }
 
     const totalAmount = round2(subtotal + serviceFee + transportUsd);
-    const bookingRef = `BK-${Math.floor(100000 + Math.random() * 900000)}`;
+    if (!(totalAmount >= 0) || !Number.isFinite(totalAmount)) return json({ error: "Could not price this booking" }, 400);
+    // A free booking is only one whose items are genuinely free (an attraction with free entry and free programs).
+    const genuinelyFree = totalAmount === 0 && bookingType === "attraction" && !custom_quote_id;
+    if (totalAmount === 0 && !genuinelyFree) return json({ error: "This booking has no price yet. Please contact us." }, 400);
 
     const { data: bookingData, error: insertError } = await admin
       .from("bookings")
       .insert({
-        booking_ref: bookingRef,
         traveler_id: travelerId,
-        traveler_name: traveler_name || "Guest",
-        traveler_email: traveler_email || "guest@example.com",
-        traveler_profile_picture: traveler_profile_picture || "",
+        traveler_name: clip(traveler_name, 120) || "Guest",
+        traveler_email: clip(traveler_email || caller.email, 200) || "guest@example.com",
+        traveler_profile_picture: clip(traveler_profile_picture, 500),
         booking_type: bookingType,
         item_id: custom_quote_id ? null : (institutionId || item_id || null),
         item_title: itemTitle,
@@ -279,7 +302,7 @@ Deno.serve(async (req) => {
         total_amount: totalAmount,
         entry_fee_amount: entryFeeAmount,
         tip_amount: tipAmount,
-        special_requests: special_requests || "",
+        special_requests: clip(special_requests, 2000),
         custom_quote_id: custom_quote_id || null,
         status: totalAmount > 0 ? "pending" : "confirmed",
         payment_status: totalAmount > 0 ? "pending" : "paid",
@@ -288,7 +311,8 @@ Deno.serve(async (req) => {
       .single();
 
     if (insertError || !bookingData) {
-      return json({ error: insertError?.message || "Failed to create booking" }, 500);
+      console.error("create-booking insert", insertError?.message);
+      return json({ error: "Failed to create booking" }, 500);
     }
 
     if (programRowsForInsert.length > 0) {
@@ -310,7 +334,7 @@ Deno.serve(async (req) => {
 
     return json({
       booking_id: bookingData.id,
-      booking_ref: bookingRef,
+      booking_ref: bookingData.booking_ref,
       subtotal,
       service_fee: serviceFee,
       total_amount: totalAmount,
@@ -318,6 +342,7 @@ Deno.serve(async (req) => {
       payment_status: bookingData.payment_status,
     });
   } catch (err: any) {
-    return json({ error: err?.message || "Internal server error" }, 500);
+    console.error("create-booking", err?.message);
+    return json({ error: "Internal server error" }, 500);
   }
 });

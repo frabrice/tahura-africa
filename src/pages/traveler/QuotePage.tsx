@@ -195,7 +195,7 @@ export function QuotePage() {
       const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
       const res = await fetch(`${supabaseUrl}/functions/v1/pesapal-create-order`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bookingId, booking_ref: bookingRef, amount: quote.client_total, currency: 'USD',
           description: quote.title, traveler_name: name, traveler_email: email, traveler_phone: phone,
@@ -231,7 +231,7 @@ export function QuotePage() {
       const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
       const res = await fetch(`${supabaseUrl}/functions/v1/flutterwave-create-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bookingId, booking_ref: bookingRef, amount: quote.client_total, currency: 'USD',
           description: quote.title, traveler_name: name, traveler_email: email, traveler_phone: phone,
@@ -264,7 +264,7 @@ export function QuotePage() {
       const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
       const res = await fetch(`${supabaseUrl}/functions/v1/intouch-request-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bookingId, booking_ref: bookingRef, amount_usd: quote.client_total,
           mobile_phone: digits, network: paymentMethod === 'airtel_money' ? 'airtel' : 'mtn',

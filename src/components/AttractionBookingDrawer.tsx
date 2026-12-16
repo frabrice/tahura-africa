@@ -431,7 +431,7 @@ export function AttractionBookingDrawer({
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${anonKey}`,
+          'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}`,
         },
         body: JSON.stringify({
           booking_id: bId,
@@ -479,7 +479,7 @@ export function AttractionBookingDrawer({
 
       const res = await fetch(`${supabaseUrl}/functions/v1/flutterwave-create-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bId,
           booking_ref: bRef,
@@ -534,16 +534,13 @@ export function AttractionBookingDrawer({
       data: emailData,
     });
 
-    if (selectedGuide) {
-      supabase.from('guides').select('email, name').eq('id', selectedGuide.id).maybeSingle().then(({ data: gData }) => {
-        if (gData?.email) {
-          sendEmail({
-            template: 'new_booking_guide',
-            recipient_email: gData.email,
-            recipient_name: gData.name || selectedGuide.name,
-            data: { ...emailData, guide_name: gData.name || selectedGuide.name },
-          });
-        }
+    if (selectedGuide && bookingId) {
+      // The server looks up the guide's address from the booking.
+      sendEmail({
+        template: 'new_booking_guide',
+        booking_id: bookingId,
+        recipient_role: 'guide',
+        data: { ...emailData, guide_name: selectedGuide.name },
       });
     }
   };
@@ -625,7 +622,7 @@ export function AttractionBookingDrawer({
       const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY;
       const res = await fetch(`${supabaseUrl}/functions/v1/intouch-request-payment`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${anonKey}` },
+        headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || anonKey}` },
         body: JSON.stringify({
           booking_id: bId,
           booking_ref: bRef,

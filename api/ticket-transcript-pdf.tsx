@@ -55,9 +55,22 @@ function wrapText(text: string, font: any, size: number, maxWidth: number): stri
   return lines;
 }
 
+function timingSafeEqualStr(a: string, b: string): boolean {
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
+  return diff === 0;
+}
+
 export default async function handler(request: Request) {
   if (request.method !== 'POST') {
     return new Response(JSON.stringify({ error: 'Method not allowed' }), { status: 405, headers: { 'Content-Type': 'application/json' } });
+  }
+
+  // Only the close-ticket function may ask for a transcript (shared secret, set on Vercel and Supabase).
+  const secret = process.env.TRANSCRIPT_PDF_SECRET || '';
+  const sent = request.headers.get('x-transcript-secret') || '';
+  if (!secret || sent.length !== secret.length || !timingSafeEqualStr(sent, secret)) {
+    return new Response(JSON.stringify({ error: 'Not allowed' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
   }
 
   try {

@@ -1,4 +1,5 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
+import { withCors } from "../_shared/security.ts";
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { originFromRequest } from "../_shared/origins.ts";
 
@@ -27,7 +28,7 @@ const APP_URL = Deno.env.get("APP_URL") || "https://tahuraafrica.com";
 // arbitrary address or with arbitrary "added by" text. The only input
 // that matters is host_id, and it's only usable if the caller actually
 // owns (or administers) that specific host row.
-Deno.serve(async (req: Request) => {
+Deno.serve(withCors(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
@@ -87,4 +88,4 @@ Deno.serve(async (req: Request) => {
   } catch (err: any) {
     return json({ error: "internal_error", message: err?.message || "Internal server error" }, 500);
   }
-});
+}));

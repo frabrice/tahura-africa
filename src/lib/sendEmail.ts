@@ -1,5 +1,6 @@
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
+import { supabase } from './supabase';
 
 export type EmailTemplate =
   | 'booking_confirmation_traveler'
@@ -33,8 +34,11 @@ export type EmailTemplate =
 
 interface SendEmailParams {
   template: EmailTemplate;
-  recipient_email: string;
+  /** Leave out when naming a booking and a role: the server looks up the address. */
+  recipient_email?: string;
   recipient_name?: string;
+  booking_id?: string;
+  recipient_role?: 'traveler' | 'host' | 'guide';
   data: Record<string, any>;
 }
 
@@ -47,7 +51,7 @@ async function sendWithRetry(params: SendEmailParams, retries = 2): Promise<void
       const res = await fetch(url, {
         method: 'POST',
         headers: {
-          'Authorization': `Bearer ${SUPABASE_ANON_KEY}`,
+          'Authorization': `Bearer ${(await supabase.auth.getSession()).data.session?.access_token || SUPABASE_ANON_KEY}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(params),
