@@ -597,6 +597,7 @@ function HostDetailView({ host, onBack, onUpdate, onDelete, initialEdit }: { hos
                 ) : (
                   <div className="text-sm font-medium text-neutral-900">{host.phone || '-'}</div>
                 )}
+                <div className="text-[11px] text-neutral-400 mt-1">Shared with the Kivu Ride driver taking this host's guest.</div>
               </div>
               <div>
                 <div className="text-xs font-medium text-neutral-600 mb-1">Experience</div>

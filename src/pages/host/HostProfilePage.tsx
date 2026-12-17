@@ -112,6 +112,7 @@ export function HostProfilePage() {
                     <div>
                       <p className="text-xs text-neutral-500">Phone Number</p>
                       <p className="text-sm font-medium text-neutral-900 mt-0.5">{host?.phone || '—'}</p>
+                      <p className="text-[11px] text-neutral-400 mt-1">Your phone is shared with the Kivu Ride driver taking your guest.</p>
                     </div>
                   </div>
                 </div>

@@ -4,11 +4,10 @@
 -- calls api-admin "dispatch" every minute through pg_net. That also ends unpaid
 -- holds and guest changes on time.
 --
--- The admin secret is read from Vault, never written here. Before (or after) applying,
--- store it once, in the SQL editor, with the same value as the TAHURA_API_ADMIN_SECRET
--- function secret:
---   SELECT vault.create_secret('<TAHURA_API_ADMIN_SECRET>', 'tahura_api_admin_secret');
--- Until that secret exists, the job does nothing.
+-- SUPERSEDED (19 Dec security review): do NOT put the admin secret in Vault. pg_net's
+-- request queue is open to PUBLIC, and the admin secret can create live keys. Migration
+-- 20261219100000_partner_api_security.sql reschedules this job with a dispatch-only secret
+-- (Vault name tahura_api_dispatch_secret). Until a secret exists, the job does nothing.
 -- Safe to run twice.
 
 CREATE EXTENSION IF NOT EXISTS pg_cron WITH SCHEMA pg_catalog;

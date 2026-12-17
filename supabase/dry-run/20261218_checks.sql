@@ -11,6 +11,7 @@ DECLARE
   sb uuid;
   v_payload jsonb;
   v_ok boolean;
+  v_host uuid;
 BEGIN
   -- ---------- columns ----------
   v_n := v_n + 1;
@@ -112,6 +113,39 @@ BEGIN
     SELECT fn_api_booking_payload(to_jsonb(s), 'test') INTO v_payload FROM api_sandbox_bookings s WHERE s.id = sb;
     IF v_payload->>'start_time' IS DISTINCT FROM '09:30' OR v_payload->>'date' IS NULL OR v_payload->'amount' IS NULL THEN
       v_fail := v_fail || 'the webhook payload should carry start_time (and keep the v1.1 fields)'::text; END IF;
+  END IF;
+
+  -- ---------- host contact (for the partner's driver) ----------
+  v_n := v_n + 1;
+  IF fn_api_e164('0788 123 456') IS DISTINCT FROM '+250788123456' OR fn_api_e164('00250788123456') IS DISTINCT FROM '+250788123456'
+     OR fn_api_e164('250788123456') IS DISTINCT FROM '+250788123456' OR fn_api_e164('+1 (415) 555-0100') IS DISTINCT FROM '+14155550100'
+     OR fn_api_e164('call me') IS NOT NULL OR fn_api_e164('') IS NOT NULL OR fn_api_e164(NULL) IS NOT NULL THEN
+    v_fail := v_fail || 'fn_api_e164 is wrong'::text; END IF;
+  v_n := v_n + 1;
+  IF has_function_privilege('anon', 'fn_api_host_contact(jsonb)', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'fn_api_host_contact(jsonb)', 'EXECUTE') THEN
+    v_fail := v_fail || 'fn_api_host_contact must be service_role only'::text; END IF;
+  SELECT id INTO v_host FROM partner_hosts ORDER BY created_at LIMIT 1;
+  IF v_host IS NOT NULL AND v_partner IS NOT NULL THEN
+    UPDATE partner_hosts SET phone = '0788 000 111' WHERE id = v_host;
+    INSERT INTO api_sandbox_bookings (api_partner_id, booking_type, item_title, booking_date, guests, traveler_name, traveler_email,
+                                      subtotal, service_fee, total_amount, status, payment_status, host_id)
+    VALUES (v_partner, 'experience', 'Dry run', current_date + 3, 1, 'Dry Run', '', 10, 1, 11, 'pending', 'pending', v_host)
+    RETURNING id INTO sb;
+    v_n := v_n + 1;
+    SELECT fn_api_booking_payload(to_jsonb(s), 'test') INTO v_payload FROM api_sandbox_bookings s WHERE s.id = sb;
+    IF NOT (v_payload ? 'host_contact') OR v_payload->'host_contact' <> 'null'::jsonb THEN
+      v_fail := v_fail || 'a pending hold must get host_contact null'::text; END IF;
+    v_n := v_n + 1;
+    UPDATE api_sandbox_bookings SET status = 'confirmed', payment_status = 'paid' WHERE id = sb;
+    SELECT fn_api_booking_payload(to_jsonb(s), 'test') INTO v_payload FROM api_sandbox_bookings s WHERE s.id = sb;
+    IF v_payload->'host_contact'->>'phone' IS DISTINCT FROM '+250788000111' THEN
+      v_fail := v_fail || 'a paid booking should carry the host phone as E.164'::text; END IF;
+    v_n := v_n + 1;
+    UPDATE api_sandbox_bookings SET status = 'cancelled' WHERE id = sb;
+    SELECT fn_api_booking_payload(to_jsonb(s), 'test') INTO v_payload FROM api_sandbox_bookings s WHERE s.id = sb;
+    IF v_payload->'host_contact' <> 'null'::jsonb THEN
+      v_fail := v_fail || 'a cancelled booking must get host_contact null'::text; END IF;
   END IF;
 
   IF cardinality(v_fail) > 0 THEN

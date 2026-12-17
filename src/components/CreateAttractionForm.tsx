@@ -480,6 +480,7 @@ export function CreateAttractionForm({ onComplete, onCancel, existingInstitution
             <div className="space-y-3.5">
               <Field label="Phone">
                 <PhoneInput value={phone} onChange={setPhone} />
+                <p className="text-[11px] text-neutral-400 mt-1">Shared with the Kivu Ride driver bringing visitors here.</p>
               </Field>
               <Field label="Email">
                 <TextInput type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="attraction@email.com" />
