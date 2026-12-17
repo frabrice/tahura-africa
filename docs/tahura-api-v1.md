@@ -4,6 +4,23 @@ For Kivu Ride's developers. This is how the Kivu Ride app shows Tahura experienc
 
 **Who holds the money:** Kivu Ride sells the booking and collects the traveler's money in the Kivu Ride app. You then call `mark-paid`. Tahura confirms the booking, pays the host or attraction from its own payout ledger, and settles with Kivu Ride. Tahura never charges the traveler for a booking made through the API.
 
+**Who tells the traveler:** Kivu Ride does. Tahura never emails the traveler of an API booking (hosts are told as usual).
+
+### What is new in v1.1 (17 Dec 2026)
+
+Every addition is optional, so v1 calls work unchanged. `amount_rwf` stays.
+
+| Change | Where |
+|---|---|
+| A traveler can be booked with a **phone and no email** | `POST /v1/bookings` |
+| Pick the **charge currency**; the price in it is **fixed when the booking is held** | `currency` on quotes and bookings, `amount_charge` |
+| `mark-paid` checks against the stored total, so a rate change during the hold no longer fails | `mark-paid` |
+| **Refund split** on cancel, from your cancellation policy and a `reason_code` | `cancel`, `refund` |
+| **Change the number of guests**; an increase waits for the difference | `PATCH /v1/bookings/{id}` |
+| **Settlement statement** | `GET /v1/settlements` |
+| Webhooks for changes made by Tahura Operations now leave within a minute | webhooks |
+| The service fee is rounded to the cent for every listing type | quotes |
+
 ---
 
 ## 1. The flow in one picture
@@ -17,9 +34,10 @@ show the price  ───────────────────▶  PO
 traveler taps "Book"  ─────────────▶  POST /v1/bookings          → status pending, held for 10 minutes
 traveler pays in Kivu Ride  ───────▶  POST /v1/bookings/{id}/mark-paid → status confirmed, paid
                        ◀───────────   webhook booking.paid
-later changes  ────────────────────▶  PATCH /v1/bookings/{id}  (move the date)
-                                      POST  /v1/bookings/{id}/cancel
+later changes  ────────────────────▶  PATCH /v1/bookings/{id}  (move the date, change the guests)
+                                      POST  /v1/bookings/{id}/cancel  → refund split
                        ◀───────────   webhooks booking.updated / booking.cancelled / booking.expired
+every Monday  ─────────────────────▶  GET  /v1/settlements?from=&to=
 ```
 
 If `mark-paid` does not arrive within **10 minutes**, the hold ends. The booking becomes `cancelled`, a `booking.expired` webhook is sent, and the places go back on sale. To hold the places again, make a new booking.
@@ -52,7 +70,8 @@ The API is server-to-server: it sends no CORS headers, so browsers cannot call i
 ## 3. Conventions
 
 - **JSON in and out.** Send `Content-Type: application/json`.
-- **Money:** amounts are in **USD**, the currency Tahura prices in. A quote also gives the RWF total at Tahura's current rate (`amount_rwf`). Kivu Ride can collect in USD or RWF.
+- **Money:** `amount` is in **USD**, the currency Tahura prices in. `amount_charge` is the same price in the **charge currency** you ask for (default RWF): each line is converted at Tahura's rate and rounded in the currency's minor units (RWF has none, USD has cents), and the total is the sum of the lines. `amount_minor` and `total_minor` give the same amounts as whole numbers of minor units. A booking keeps the rate and total it was held with for its whole life. `amount_rwf` (v1) is still there.
+- **Currencies** are data on Tahura's side: today RWF and USD. Adding one (for example KES or UGX) is a new row, and a `currency` that is not offered gives `400 validation_error` with the list.
 - **Dates** are `YYYY-MM-DD`, in Kigali time.
 - **Ids** are UUIDs.
 - **Pages:** list endpoints take `limit` (1–100, default 20) and `offset`, and return `total` and `has_more`.
@@ -74,6 +93,9 @@ Every error has the same shape and an HTTP status:
 | 409 | `not_available` | The date is full, closed or the host is off. `details.reason` says why |
 | 409 | `duplicate_external_reference` | You already made a booking with this `external_reference` |
 | 409 | `booking_cancelled`, `booking_completed`, `not_changeable` | The booking cannot do that now |
+| 409 | `payment_reference_used` | This `payment_reference` already paid another booking |
+| 409 | `change_pending` | A guest change is waiting for payment. Pay it, or send the current guests to drop it |
+| 409 | `change_expired` | The guest change ended before it was paid. Refund the difference; the booking is unchanged |
 | 409 | `request_in_progress` | The first request with this Idempotency-Key is still running |
 | 422 | `amount_mismatch` | `mark-paid` amount is less than the booking costs |
 | 422 | `idempotency_mismatch` | The same Idempotency-Key was used with a different body |
@@ -157,7 +179,8 @@ Prices a booking without holding anything. It uses the same rules as the Tahura 
 ```json
 { "listing_id": "…", "date": "2027-01-05", "guests": 2,
   "program_ids": ["…"],   // attractions only, optional
-  "guide_id": "…"          // attractions only, optional
+  "guide_id": "…",         // attractions only, optional
+  "currency": "RWF"        // optional (v1.1): the charge currency, default RWF
 }
 ```
 
@@ -165,15 +188,18 @@ Prices a booking without holding anything. It uses the same rules as the Tahura 
 {
   "object": "quote", "listing_id": "…", "type": "experience", "date": "2027-01-05", "guests": 2,
   "duration_days": null, "available": true,
-  "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3, "total": 39,
+  "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3.6, "total": 39.6,
               "lines": [ { "label": "Akagera Community Beekeeping Experience × 2", "amount": 36 },
-                         { "label": "Service fee", "amount": 3 } ] },
-  "amount_rwf": { "currency": "RWF", "rate": 1300, "total": 50700 },
+                         { "label": "Service fee", "amount": 3.6 } ] },
+  "amount_rwf": { "currency": "RWF", "rate": 1300, "total": 51480 },
+  "amount_charge": { "currency": "RWF", "rate": 1300, "minor_units": 0, "total": 51480, "total_minor": 51480,
+                     "lines": [ { "label": "Akagera Community Beekeeping Experience × 2", "amount": 46800, "amount_minor": 46800 },
+                                { "label": "Service fee", "amount": 4680, "amount_minor": 4680 } ] },
   "ride": null
 }
 ```
 
-Show `amount.lines` to the traveler. Rides to and from the activity are Kivu Ride's own bookings and are priced by Kivu Ride, so `ride` is always null.
+Show `amount_charge.lines` to the traveler (or `amount.lines` in USD). A quote holds nothing: the rate can still change until you make the booking. Rides to and from the activity are Kivu Ride's own bookings and are priced by Kivu Ride, so `ride` is always null.
 
 ### `POST /v1/bookings` — hold the places
 
@@ -183,12 +209,16 @@ Needs an `Idempotency-Key`.
 {
   "listing_id": "…", "date": "2027-01-05", "guests": 2,
   "program_ids": [], "guide_id": null,
-  "traveler": { "name": "Aline Uwase", "email": "aline@example.com", "phone": "+250788000000" },
+  "traveler": { "name": "Aline Uwase", "phone": "+250788000000" },
+  "currency": "RWF",
   "special_requests": "Vegetarian lunch",
   "external_reference": "KR-ORDER-88213"
 }
 ```
 
+- `traveler` needs a `name` and an `email` **or** a `phone` (v1.1). Without an email, `phone` must be an international number (E.164), for example `+250788000000`; spaces and dashes are removed for you. Send both when you have both.
+- Tahura never emails the traveler of an API booking: Kivu Ride is the seller and tells the traveler itself.
+- `currency` (optional, v1.1, default `RWF`) is the charge currency. Tahura fixes the price in it now, at the current rate, for the life of the booking: `amount_charge` in the response is what `mark-paid` expects.
 - `external_reference` is **your** order id. It is optional but recommended: it must be unique per partner, and you can search by it.
 - Tahura prices the booking itself. You cannot send a price.
 
@@ -202,31 +232,35 @@ Needs an `Idempotency-Key`.
   "date": "2027-01-05", "duration_days": null, "guests": 2,
   "status": "pending", "payment_status": "pending",
   "hold_expires_at": "2027-01-02T09:40:00Z",
-  "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3, "total": 39 },
+  "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3.6, "total": 39.6 },
+  "amount_charge": { "currency": "RWF", "rate": 1300, "total": 51480, "total_minor": 51480, "lines": [ "…as in the quote…" ] },
+  "refund": null,
   "cancellation_reason": null, "created_at": "…", "updated_at": "…"
 }
 ```
 
-If the date filled up since your quote, you get `409 not_available`.
+If the date filled up since your quote, you get `409 not_available`. Bookings made before v1.1 have `amount_charge: null`.
 
 ### `POST /v1/bookings/{id}/mark-paid` — the traveler paid Kivu Ride
 
 Needs an `Idempotency-Key`.
 
 ```json
-{ "payment_reference": "KRPAY-55120", "amount": 50700, "currency": "RWF" }
+{ "payment_reference": "KRPAY-55120", "amount": 51480, "currency": "RWF" }
 ```
 
-- `currency` is `USD` or `RWF`. RWF is checked against the booking's USD total × Tahura's rate (the quote's `amount_rwf`).
+- `currency` is `USD` or the booking's charge currency. The charge currency is checked against the **stored** `amount_charge.total`, so a rate change during the hold never makes a correct payment fail. USD is checked against `amount.total`.
+- Bookings made before v1.1 (no `amount_charge`) take `USD` or `RWF`, with RWF at today's rate, as in v1.
 - An amount below the price gives `422 amount_mismatch` with `details.expected`. Paying more is accepted.
-- Calling it again for a paid booking returns the booking unchanged. The same `payment_reference` is never counted twice.
+- Calling it again for a paid booking returns the booking unchanged. The same `payment_reference` is never counted twice, and one used for another booking gives `409 payment_reference_used`.
 - If the hold already ended, you get `409 booking_cancelled`. Refund the traveler, or make a new booking.
+- If the booking is paid and a guest increase is waiting, this call pays the difference (see `PATCH` below).
 
 It returns the booking with `status: "confirmed"` and `payment_status: "paid"`.
 
 ### `GET /v1/bookings/{id}` and `GET /v1/bookings`
 
-The list endpoint takes `status`, `external_reference`, `limit` and `offset`, and returns only your own bookings.
+The list endpoint takes `status`, `external_reference`, `limit` and `offset`, and returns only your own bookings. The single booking also has `pending_change`: a guest change waiting for payment, or `null`.
 
 Booking `status` is one of:
 
@@ -237,19 +271,87 @@ Booking `status` is one of:
 
 `payment_status` is `pending`, `paid` or `failed`.
 
-### `PATCH /v1/bookings/{id}` — move the date
+### `PATCH /v1/bookings/{id}` — move the date, change the number of guests
 
 ```json
 { "date": "2027-01-12" }
+{ "guests": 3 }
+{ "date": "2027-01-12", "guests": 3 }
 ```
 
-Only for `pending` or `confirmed` bookings, and only to a date that is available. The price does not change.
+Only for `pending` or `confirmed` bookings.
+
+- **Date:** only to a date that is available. The price, and the stored charge rate, do not change.
+- **Guests** (v1.1): Tahura checks the room (the listing's group size, an attraction's daily capacity) and prices the new number like a new booking, converted at the rate **stored on the booking**. The response is the booking plus a `change`:
+
+```json
+"change": {
+  "id": "…", "object": "booking_change", "kind": "guests", "status": "pending",
+  "guests_from": 2, "guests_to": 3,
+  "difference": { "usd": 19.8, "charge": { "currency": "RWF", "total": 25740 } },
+  "amount_due": { "usd": 19.8, "charge": { "currency": "RWF", "total": 25740 } },
+  "refund_due_amount": null,
+  "expires_at": "2027-01-03T10:10:00Z", "payment_reference": null, "created_at": "…", "applied_at": null
+}
+```
+
+| The booking is | Fewer guests | More guests |
+|---|---|---|
+| not paid yet (`pending`) | applied now; `mark-paid` expects the new total | applied now; `mark-paid` expects the new total |
+| paid (`confirmed`) | applied now; `refund_due_amount` is what you give back | **waits** (`status: "pending"`) until you pay `amount_due` |
+
+To pay a waiting increase, collect the difference and call `mark-paid` with a **new** `payment_reference` and the `amount_due` amount. The change becomes `applied`, the booking's guests and totals change, and you get `booking.updated`.
+
+If the difference is not paid within **10 minutes**, the change ends (`expired`) and the booking stays exactly as it was, still confirmed. Paying after that gives `409 change_expired`: refund the difference. To drop a waiting change yourself, send the current number of guests. Only one change can wait at a time (`409 change_pending`).
 
 ### `POST /v1/bookings/{id}/cancel`
 
-Needs an `Idempotency-Key`. The body is optional: `{ "reason": "Traveler changed plans" }`.
+Needs an `Idempotency-Key`. The body is optional:
 
-The response is the booking, plus `refund_due: true` if it had been paid. **Kivu Ride refunds the traveler** under its own policy, and Tahura reverses the payout to the host. A completed booking cannot be cancelled.
+```json
+{ "reason": "Traveler changed plans", "reason_code": "traveler" }
+```
+
+`reason_code` (v1.1) is one of `traveler` (the default), `host`, `weather`, `operations`, `payment_failed`.
+
+For a **paid** booking, Tahura works out the refund split and returns it in `refund`, next to `refund_due`:
+
+```json
+"refund_due": true,
+"refund": { "percent": 50, "reason_code": "traveler", "amount_usd": 19.8,
+            "amount_charge": { "currency": "RWF", "total": 25740 }, "host_keeps_usd": 17.82 }
+```
+
+- `percent` comes from your cancellation policy and the hours left before the start (bookings have a date, not a time, so the start counts as **08:00 Kigali** that day). Kivu Ride's policy: **100 %** back 24 h or more before the start, **50 %** under 24 h, **0 %** after the start.
+- `host`, `weather`, `operations` and `payment_failed` always give **100 %**.
+- `amount_usd` and `amount_charge` are the visit refund; **Kivu Ride refunds the traveler** that amount (and its own ride under its own rules). `host_keeps_usd` is what the host (or attraction and guide) keep.
+- Tahura reverses only the refunded share of the host's payout: all of it at 100 %, none at 0 %.
+- `refund_due` is `true` when the booking was paid and `percent` is above 0.
+- When Tahura Operations cancels a paid booking, `booking.cancelled` carries the same `refund` block, at 100 % with `reason_code: "operations"`.
+
+A completed booking cannot be cancelled.
+
+### `GET /v1/settlements?from=2027-01-04&to=2027-01-10` — settlement statement (v1.1)
+
+What Kivu Ride owes Tahura for a period, at most 93 days. The weekly statement (Monday, for the week before) is the one Kivu Ride pays against.
+
+A row is a **paid** booking that either took place in the period (date from `from` to `to`, not after today) or was cancelled in the period (Kigali days).
+
+```json
+{
+  "object": "settlement", "mode": "live", "from": "2027-01-04", "to": "2027-01-10", "generated_at": "…",
+  "rows": [{
+    "booking_id": "…", "reference": "BK-1000001", "external_reference": "KR-ORDER-88213", "date": "2027-01-05",
+    "outcome": "completed", "cancelled_at": null, "payment_references": ["KRPAY-55120"],
+    "amount_usd": 39.6, "amount_charge": { "currency": "RWF", "rate": 1300, "total": 51480 },
+    "refund": null,
+    "net_owed_usd": 39.6, "net_owed_charge": { "currency": "RWF", "total": 51480 }
+  }],
+  "totals": { "bookings": 1, "completed": 1, "cancelled": 0, "net_owed_usd": 39.6, "net_owed_by_currency": { "RWF": 51480 } }
+}
+```
+
+Owed per row = the visit total minus the refund split, in USD and in the charge currency at the rate fixed when the booking was held. Match rows to your orders by `external_reference` and `payment_references`. Tahura Administration can also export the same statement as CSV from the developer portal.
 
 ---
 
@@ -265,7 +367,9 @@ Tahura posts events to your HTTPS address when a booking changes, wherever the c
 | `booking.cancelled` | It was cancelled (by you or by Tahura Operations) |
 | `booking.expired` | It was not paid within 10 minutes |
 
-Paying a booking sends both `booking.paid` and `booking.updated`, because the status moves to `confirmed` at the same time.
+Paying a booking sends both `booking.paid` and `booking.updated`, because the status moves to `confirmed` at the same time. A guest change sends `booking.updated` when it is applied, with the new `guests`, `amount` and `amount_charge`.
+
+`data` is the booking, with `amount_charge` and, on `booking.cancelled` of a paid booking, the `refund` split. Events from changes made outside the API (Tahura Operations, a hold running out) leave within about a minute.
 
 ```
 POST https://your-server.example/tahura/webhooks
@@ -324,16 +428,19 @@ API=https://htzhwvthtcqudnxbsozd.supabase.co/functions/v1/api-v1
 curl -s "$API/v1/listings?type=experience&limit=5" -H "Authorization: Bearer $KEY"
 
 curl -s -X POST "$API/v1/quotes" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
-  -d '{"listing_id":"LISTING_ID","date":"2027-01-05","guests":2}'
+  -d '{"listing_id":"LISTING_ID","date":"2027-01-05","guests":2,"currency":"RWF"}'
 
 curl -s -X POST "$API/v1/bookings" -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
   -H "Idempotency-Key: $(uuidgen)" \
-  -d '{"listing_id":"LISTING_ID","date":"2027-01-05","guests":2,
-       "traveler":{"name":"Test Traveler","email":"test@example.com"},"external_reference":"KR-TEST-1"}'
+  -d '{"listing_id":"LISTING_ID","date":"2027-01-05","guests":2,"currency":"RWF",
+       "traveler":{"name":"Test Traveler","phone":"+250788000000"},"external_reference":"KR-TEST-1"}'
 
+# amount = amount_charge.total from the booking
 curl -s -X POST "$API/v1/bookings/BOOKING_ID/mark-paid" -H "Authorization: Bearer $KEY" \
   -H "Content-Type: application/json" -H "Idempotency-Key: $(uuidgen)" \
-  -d '{"payment_reference":"KRPAY-TEST-1","amount":50700,"currency":"RWF"}'
+  -d '{"payment_reference":"KRPAY-TEST-1","amount":51480,"currency":"RWF"}'
+
+curl -s "$API/v1/settlements?from=2027-01-04&to=2027-01-10" -H "Authorization: Bearer $KEY"
 ```
 
 ---
@@ -343,12 +450,16 @@ curl -s -X POST "$API/v1/bookings/BOOKING_ID/mark-paid" -H "Authorization: Beare
 Do all of this with a **test** key:
 
 1. List, quote and book an experience, a homestay and an attraction (with a program).
-2. Mark one paid in USD and one in RWF. Send one with too little money and check you get `amount_mismatch`.
-3. Let a hold run out, and check you get `booking.expired`.
-4. Move a date. Cancel a paid booking and check `refund_due`.
-5. Retry each POST with the same Idempotency-Key and check nothing happens twice.
-6. Receive every webhook, check the signature, and handle a repeat.
-7. Show errors to the traveler in plain words, especially `not_available`.
+2. Book one traveler with a phone and no email, and one with an email.
+3. Book with `currency: "RWF"` and with `"USD"`. Mark each paid with its `amount_charge.total`, and one in USD. Send one with too little money and check you get `amount_mismatch`.
+4. Let a hold run out, and check you get `booking.expired`.
+5. Move a date, and check `amount_charge` did not change.
+6. Add a guest to a paid booking: pay `amount_due` with a new `payment_reference` and check `booking.updated`. Add another and let it run out: check the booking stays confirmed. Remove a guest and check `refund_due_amount`.
+7. Cancel paid bookings more than 24 h before, under 24 h before, and with `reason_code: "weather"`. Check `refund.percent` (100, 50, 100) and the amounts.
+8. Read `GET /v1/settlements` for the week and match every row to your orders.
+9. Retry each POST with the same Idempotency-Key and check nothing happens twice.
+10. Receive every webhook, check the signature, and handle a repeat.
+11. Show errors to the traveler in plain words, especially `not_available`, `change_pending` and `change_expired`.
 
 Then ask Tahura Administration for a **live** key. Revoke any key that leaks, on the portal, and make a new one.
 

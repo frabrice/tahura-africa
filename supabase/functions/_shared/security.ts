@@ -104,13 +104,48 @@ export function serverError(req: Request, where: string, err: unknown, status = 
   return json(req, { error: "Something went wrong. Please try again.", code: "server_error" }, status);
 }
 
-/** USD → RWF: the "USD to RWF" rule in system_rules, else the INTOUCH_USD_TO_RWF secret, else 1300. */
+/**
+ * USD → RWF: the RWF row of exchange_rates (kept equal to the "USD to RWF rate" rule),
+ * else that rule, else the INTOUCH_USD_TO_RWF secret, else 1300.
+ */
 export async function usdToRwf(): Promise<number> {
+  const { data: row } = await admin.from("exchange_rates").select("per_usd").eq("currency", "RWF").maybeSingle();
+  const fromTable = Number(row?.per_usd);
+  if (fromTable > 0) return fromTable;
   const { data } = await admin.from("system_rules").select("value").eq("name", "USD to RWF rate").maybeSingle();
   const fromRule = Number(data?.value);
   if (fromRule > 0) return fromRule;
   const fromEnv = Number(Deno.env.get("INTOUCH_USD_TO_RWF") || "");
   return fromEnv > 0 ? fromEnv : 1300;
+}
+
+export interface ExchangeRate {
+  currency: string;
+  per_usd: number;      // units of this currency for 1 USD
+  minor_units: number;  // RWF 0, USD 2
+  active: boolean;
+}
+
+/** One currency's rate. RWF falls back to usdToRwf() and USD is always 1, so they work before the table exists. */
+export async function exchangeRate(currency: string): Promise<ExchangeRate | null> {
+  const code = currency.toUpperCase();
+  const { data } = await admin.from("exchange_rates").select("currency, per_usd, minor_units, active").eq("currency", code).maybeSingle();
+  if (data && Number(data.per_usd) > 0) {
+    return { currency: data.currency, per_usd: Number(data.per_usd), minor_units: Number(data.minor_units), active: !!data.active };
+  }
+  if (code === "USD") return { currency: "USD", per_usd: 1, minor_units: 2, active: true };
+  if (code === "RWF") return { currency: "RWF", per_usd: await usdToRwf(), minor_units: 0, active: true };
+  return null;
+}
+
+/** USD → the currency's minor units (integer), rounded half up. */
+export function toMinor(usd: number, rate: Pick<ExchangeRate, "per_usd" | "minor_units">): number {
+  return Math.round(Number((usd * rate.per_usd * 10 ** rate.minor_units).toFixed(6)));
+}
+
+/** Minor units → major units (e.g. 1250 cents → 12.5). */
+export function fromMinor(minor: number, minorUnits: number): number {
+  return Number((minor / 10 ** minorUnits).toFixed(minorUnits));
 }
 
 export interface PayableBooking {

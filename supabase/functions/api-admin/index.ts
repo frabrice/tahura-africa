@@ -1,6 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { admin, clientIp, safeEqual, underLimit } from "../_shared/security.ts";
 import { dispatchWebhooks, signPayload } from "../_shared/webhooks.ts";
+import { settlementCsv, settlementStatement } from "../_shared/settlements.ts";
 
 // ===========================================================================
 // Partner API administration. Called only by Kivu Daily's server (its
@@ -63,18 +64,20 @@ Deno.serve(async (req: Request) => {
   try {
     switch (b.action) {
       case "overview": {
-        const [partners, keys, hooks, deliveries, calls] = await Promise.all([
-          admin.from("api_partners").select("id, name, slug, contact_email, active, created_at").order("created_at"),
+        const [partners, keys, hooks, deliveries, calls, policies] = await Promise.all([
+          admin.from("api_partners").select("id, name, slug, contact_email, active, notify_traveler, created_at").order("created_at"),
           admin.from("api_keys").select("id, partner_id, mode, prefix, label, created_by, created_at, last_used_at, revoked_at").order("created_at", { ascending: false }),
           admin.from("api_webhooks").select("id, partner_id, mode, url, events, active, created_at").order("created_at"),
           admin.from("api_webhook_deliveries").select("id, webhook_id, event, status, attempts, last_status_code, last_error, created_at, delivered_at")
             .order("id", { ascending: false }).limit(50),
           admin.from("api_request_log").select("partner_id, mode, method, path, status, ms, error_code, created_at")
             .order("id", { ascending: false }).limit(100),
+          admin.from("api_cancellation_policies").select("partner_id, min_hours_before, visit_refund_pct").order("min_hours_before", { ascending: false }),
         ]);
         return out(200, {
           partners: partners.data || [], keys: keys.data || [], webhooks: hooks.data || [],
           deliveries: deliveries.data || [], calls: calls.data || [], events: EVENTS,
+          cancellation_policies: policies.data || [],
         });
       }
 
@@ -158,6 +161,45 @@ Deno.serve(async (req: Request) => {
         } catch (e) {
           return out(200, { delivered: false, error: e instanceof Error ? e.message.slice(0, 200) : "network error" });
         }
+      }
+
+      case "set_partner_options": {
+        // notify_traveler: false (default) = the partner tells its travelers; Tahura emails only hosts.
+        if (!isUuid(b.partner_id) || typeof b.notify_traveler !== "boolean") return bad("partner_id and notify_traveler (true or false) are required");
+        await admin.from("api_partners").update({ notify_traveler: b.notify_traveler }).eq("id", b.partner_id);
+        return out(200, { ok: true });
+      }
+
+      case "set_cancellation_policy": {
+        // rows: [{ min_hours_before, visit_refund_pct }]; an empty list means 100 % back (the v1 behaviour).
+        if (!isUuid(b.partner_id) || !Array.isArray(b.rows) || b.rows.length > 10) return bad("partner_id and rows (up to 10) are required");
+        const rows = b.rows.map((r: { min_hours_before: unknown; visit_refund_pct: unknown }) => ({
+          partner_id: b.partner_id, min_hours_before: Number(r.min_hours_before), visit_refund_pct: Number(r.visit_refund_pct),
+        }));
+        if (rows.some((r: { min_hours_before: number; visit_refund_pct: number }) =>
+          !Number.isInteger(r.min_hours_before) || Math.abs(r.min_hours_before) > 24 * 365 ||
+          !(r.visit_refund_pct >= 0 && r.visit_refund_pct <= 100))) {
+          return bad("Each row needs min_hours_before (whole hours) and visit_refund_pct (0–100)");
+        }
+        if (new Set(rows.map((r: { min_hours_before: number }) => r.min_hours_before)).size !== rows.length) return bad("Each min_hours_before may appear once");
+        await admin.from("api_cancellation_policies").delete().eq("partner_id", b.partner_id);
+        if (rows.length) {
+          const { error } = await admin.from("api_cancellation_policies").insert(rows);
+          if (error) return bad("Could not save the policy");
+        }
+        return out(200, { ok: true });
+      }
+
+      case "settlements": {
+        // The partner's settlement statement, as JSON and CSV, for the portal's export.
+        const from = String(b.from || ""), to = String(b.to || "");
+        const okDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(Date.parse(d));
+        if (!isUuid(b.partner_id) || !isMode(b.mode) || !okDate(from) || !okDate(to) || to < from) {
+          return bad("partner_id, mode, from and to (YYYY-MM-DD) are required");
+        }
+        if ((Date.parse(to) - Date.parse(from)) / 86400_000 > 92) return bad("Ask for at most 93 days at a time");
+        const statement = await settlementStatement({ partnerId: b.partner_id, mode: b.mode, from, to });
+        return out(200, { statement, csv: settlementCsv(statement) });
       }
 
       case "dispatch": {

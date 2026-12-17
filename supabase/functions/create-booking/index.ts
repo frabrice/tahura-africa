@@ -206,7 +206,7 @@ Deno.serve(async (req) => {
       itemTitle = listing.title;
       const basePrice = Number(listing.pricing?.base_price || 0);
       subtotal = basePrice * Number(guests);
-      serviceFee = Math.round(subtotal * commissionRate);
+      serviceFee = round2(subtotal * commissionRate); // cents, the same rule as attractions and the partner API
 
       // Host implies partner — re-derive server-side rather than trust the
       // client's resolved partner id, same invariant the rest of the app

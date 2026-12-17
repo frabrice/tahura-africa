@@ -1090,17 +1090,39 @@ async function isKnownEmail(email: string): Promise<boolean> {
   return data === true;
 }
 
+/**
+ * Bookings sold by an API partner (Kivu Ride) belong to the partner's traveler: the partner
+ * tells them itself, so Tahura does not email them unless the partner's notify_traveler is on.
+ */
+async function travelerNoticesAllowed(apiPartnerId: string | null): Promise<boolean> {
+  if (!apiPartnerId) return true;
+  const { data } = await supabase.from("api_partners").select("notify_traveler").eq("id", apiPartnerId).maybeSingle();
+  return data?.notify_traveler === true;
+}
+
+/** True when the address is the traveler of a partner booking that must not be emailed by Tahura. */
+async function isSilencedPartnerTraveler(email: string, bookingId: unknown): Promise<boolean> {
+  if (typeof bookingId !== "string" || !/^[0-9a-f-]{36}$/i.test(bookingId)) return false;
+  const { data: b } = await supabase.from("bookings").select("traveler_email, api_partner_id").eq("id", bookingId).maybeSingle();
+  if (!b?.api_partner_id || !b.traveler_email || b.traveler_email.toLowerCase() !== email.toLowerCase()) return false;
+  return !(await travelerNoticesAllowed(b.api_partner_id));
+}
+
 /** The address for a role on a booking (booking emails from the website). */
 async function bookingRecipient(bookingId: string, role: string, callerId: string | null):
   Promise<{ email: string; name: string } | null> {
   if (!/^[0-9a-f-]{36}$/i.test(bookingId)) return null;
   const { data: b } = await supabase.from("bookings")
-    .select("traveler_id, traveler_email, traveler_name, host_id, guide_id, created_at").eq("id", bookingId).maybeSingle();
+    .select("traveler_id, traveler_email, traveler_name, host_id, guide_id, created_at, api_partner_id").eq("id", bookingId).maybeSingle();
   if (!b) return null;
   // The website may only email about its own booking: the traveler's, or a guest booking made in the last 2 hours.
   const mine = b.traveler_id ? b.traveler_id === callerId : Date.now() - new Date(b.created_at).getTime() < 2 * 3600_000;
   if (!mine) return null;
-  if (role === "traveler") return b.traveler_email ? { email: b.traveler_email, name: b.traveler_name || "" } : null;
+  if (role === "traveler") {
+    if (!b.traveler_email) return null;   // phone-only traveler: nothing to send
+    if (!(await travelerNoticesAllowed(b.api_partner_id))) return null;
+    return { email: b.traveler_email, name: b.traveler_name || "" };
+  }
   if (role === "host" && b.host_id) {
     const { data: h } = await supabase.from("partner_hosts").select("email, name").eq("id", b.host_id).maybeSingle();
     return h?.email ? { email: h.email, name: h.name || "" } : null;
@@ -1151,6 +1173,11 @@ Deno.serve(async (req: Request) => {
       safeData = escapeDeep(withoutLinks(safeData)) as Record<string, unknown>;
     } else if (!recipientEmail) {
       return json(req, { error: "Missing recipient", code: "bad_recipient" }, 400);
+    }
+
+    // Whoever sends it (website, Operations or a function): a partner's traveler is told by the partner.
+    if (await isSilencedPartnerTraveler(recipientEmail, booking_id ?? (data as Record<string, unknown>)?.booking_id)) {
+      return json(req, { success: true, skipped: "partner_tells_traveler" });
     }
 
     const siteUrl = safeSiteUrl((data as Record<string, unknown>)?.site_url, originFromRequest(req, BRAND.website));

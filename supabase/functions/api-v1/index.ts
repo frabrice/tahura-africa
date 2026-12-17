@@ -1,9 +1,10 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
-import { admin, clientIp, underLimit, usdToRwf } from "../_shared/security.ts";
+import { admin, clientIp, exchangeRate, type ExchangeRate, fromMinor, toMinor, underLimit, usdToRwf } from "../_shared/security.ts";
 import { dispatchWebhooks } from "../_shared/webhooks.ts";
+import { settlementStatement } from "../_shared/settlements.ts";
 
 // ===========================================================================
-// Tahura API v1 — for partners (Kivu Ride first).
+// Tahura API v1 (v1.1 additions are all optional) — for partners (Kivu Ride first).
 // Deploy with --no-verify-jwt: partners use their own API key, not a Supabase login.
 //
 //   Authorization: Bearer tah_live_…   (or tah_test_… for the sandbox)
@@ -12,18 +13,22 @@ import { dispatchWebhooks } from "../_shared/webhooks.ts";
 // GET    /v1/listings                    ?type=&q=&limit=&offset=
 // GET    /v1/listings/{id}
 // GET    /v1/listings/{id}/availability  ?from=YYYY-MM-DD&to=YYYY-MM-DD&guests=
-// POST   /v1/quotes                      price only, nothing is held
-// POST   /v1/bookings                    holds the places for 10 minutes   (Idempotency-Key)
+// POST   /v1/quotes                      price only, nothing is held       (optional currency)
+// POST   /v1/bookings                    holds the places for 10 minutes   (Idempotency-Key, optional currency)
 // GET    /v1/bookings                    ?status=&limit=&offset=
 // GET    /v1/bookings/{id}
 // POST   /v1/bookings/{id}/mark-paid     Kivu Ride took the money            (Idempotency-Key)
-// PATCH  /v1/bookings/{id}               move the date
-// POST   /v1/bookings/{id}/cancel                                            (Idempotency-Key)
+// PATCH  /v1/bookings/{id}               move the date and/or change the number of guests
+// POST   /v1/bookings/{id}/cancel        optional reason_code → refund split (Idempotency-Key)
+// GET    /v1/settlements                 ?from=YYYY-MM-DD&to=YYYY-MM-DD
 //
 // Errors: { "error": { "code": "...", "message": "..." } } with an HTTP status.
 // ===========================================================================
 
 const HOLD_MINUTES = 10;
+const START_HOUR_KIGALI = 8;   // bookings have a date, not a time: refunds count hours to 08:00 Kigali that day
+const REASON_CODES = ["traveler", "host", "weather", "operations", "payment_failed"];
+const E164 = /^\+[1-9]\d{7,14}$/;
 const LISTING_TYPES = ["experience", "homestay", "itinerary"];
 const ALL_TYPES = [...LISTING_TYPES, "attraction"];
 
@@ -61,6 +66,44 @@ const today = () => new Date(Date.now() + 2 * 3600_000).toISOString().slice(0, 1
 const round2 = (n: number) => Math.round(n * 100) / 100;
 const clip = (v: unknown, n: number) => String(v ?? "").trim().slice(0, n);
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+
+// ---------------------------------------------------------------------------
+// Money in the charge currency
+// ---------------------------------------------------------------------------
+interface ChargeLine { label: string; amount: number; amount_minor: number }
+interface Charge { currency: string; rate: number; minor_units: number; total: number; total_minor: number; lines: ChargeLine[] }
+
+/** The currency a partner wants to charge in: optional, default RWF, must be an active row of exchange_rates. */
+async function readCurrency(v: unknown): Promise<ExchangeRate> {
+  const code = v == null || v === "" ? "RWF" : String(v).trim().toUpperCase();
+  const rate = /^[A-Z]{3}$/.test(code) ? await exchangeRate(code) : null;
+  if (!rate || !rate.active) {
+    const { data } = await admin.from("exchange_rates").select("currency").eq("active", true).order("currency");
+    const codes = (data || []).map((r) => r.currency).join(", ") || "USD, RWF";
+    throw new ApiError(400, "validation_error", "Some fields are missing or not valid", { currency: `one of: ${codes}` });
+  }
+  return rate;
+}
+
+/** USD lines → charge lines, each rounded in minor units; the total is the sum of the lines. */
+function toCharge(lines: { label: string; amount: number }[], rate: Pick<ExchangeRate, "currency" | "per_usd" | "minor_units">): Charge {
+  const out = lines.map((l) => {
+    const m = toMinor(l.amount, rate);
+    return { label: l.label, amount: fromMinor(m, rate.minor_units), amount_minor: m };
+  });
+  const totalMinor = out.reduce((s, l) => s + l.amount_minor, 0);
+  return { currency: rate.currency, rate: rate.per_usd, minor_units: rate.minor_units, total: fromMinor(totalMinor, rate.minor_units), total_minor: totalMinor, lines: out };
+}
+
+/** The rate stored on a booking (fixed at hold time), with the currency's minor units. */
+async function storedRate(b: { charge_currency?: string | null; charge_rate?: number | string | null }) {
+  if (!b.charge_currency || !(Number(b.charge_rate) > 0)) return null;
+  const row = await exchangeRate(b.charge_currency);
+  return { currency: b.charge_currency, per_usd: Number(b.charge_rate), minor_units: row?.minor_units ?? 2 };
+}
+
+const minorOf = (amount: number, minorUnits: number) => Math.round(Number((amount * 10 ** minorUnits).toFixed(6)));
+const startOf = (date: string) => Date.parse(`${date}T${String(START_HOUR_KIGALI - 2).padStart(2, "0")}:00:00Z`);
 
 // ---------------------------------------------------------------------------
 // Authentication, limits, logging
@@ -263,7 +306,14 @@ async function commissionRate(): Promise<number> {
   return (Number(data?.value) || 0) / 100;
 }
 
-async function price(input: QuoteInput) {
+interface PriceOptions {
+  /** Convert the lines to this currency (amount_charge). Default: RWF at today's rate. */
+  rate?: Pick<ExchangeRate, "currency" | "per_usd" | "minor_units">;
+  /** Guest change on an existing booking: check capacity for these extra guests only. */
+  extraGuests?: number;
+}
+
+async function price(input: QuoteInput, opts: PriceOptions = {}) {
   const listing = await loadListing(input.listing_id);
   const rate = await commissionRate();
   const lines: { label: string; amount: number }[] = [];
@@ -289,7 +339,7 @@ async function price(input: QuoteInput) {
     if (!(base > 0)) throw new ApiError(422, "not_available", "This listing has no price yet");
     subtotal = base * input.guests;
     lines.push({ label: `${l.title} × ${input.guests}`, amount: round2(subtotal) });
-    serviceFee = Math.round(subtotal * rate);
+    serviceFee = round2(subtotal * rate);   // cents, the same rule for every listing type
     draft.host_id = l.host_id;
     draft.partner_id = l.partner_id;
     if (l.host_id) {
@@ -324,8 +374,16 @@ async function price(input: QuoteInput) {
   if (serviceFee) lines.push({ label: "Service fee", amount: serviceFee });
   const total = round2(subtotal + serviceFee);
   const rwfRate = await usdToRwf();
-  const availability = await checkAvailability(listing, input.date, input.guests, draft.guide_id);
+  const charge = toCharge(lines, opts.rate ?? { currency: "RWF", per_usd: rwfRate, minor_units: 0 });
+  let availability: { available: boolean; reason?: string } = { available: true };
+  if (opts.extraGuests == null) {
+    availability = await checkAvailability(listing, input.date, input.guests, draft.guide_id);
+  } else if (opts.extraGuests > 0 && listing.kind === "attraction") {
+    // The booking already holds its own places: only the extra guests need room.
+    availability = await checkAvailability(listing, input.date, opts.extraGuests, null);
+  }
   return {
+    charge,
     listing,
     draft: { ...draft, subtotal: round2(subtotal), service_fee: serviceFee, total_amount: total },
     quote: {
@@ -339,6 +397,7 @@ async function price(input: QuoteInput) {
       ...(availability.reason ? { unavailable_reason: availability.reason } : {}),
       amount: { currency: "USD", subtotal: round2(subtotal), service_fee: serviceFee, total, lines },
       amount_rwf: { currency: "RWF", rate: rwfRate, total: Math.round(total * rwfRate) },
+      amount_charge: charge,
       ride: null, // rides are Kivu Ride bookings, priced by Kivu Ride
     },
   };
@@ -406,10 +465,39 @@ async function availabilityRange(id: string, url: URL) {
 // Bookings
 // ---------------------------------------------------------------------------
 const table = (ctx: Ctx) => ctx.mode === "test" ? "api_sandbox_bookings" : "bookings";
-const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, created_at, updated_at, api_partner_id";
+const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, cancelled_at, created_at, updated_at, api_partner_id, guide_id, charge_currency, charge_rate, charge_total, charge_lines, refund_percent, refund_reason_code, refund_amount_usd, refund_amount_charge, refund_host_keeps_usd";
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // deno-lint-ignore no-explicit-any
-function bookingOut(b: any, ctx: Ctx) {
+type Row = any;
+
+/** The charge fixed when the booking was held (null for bookings made before v1.1). */
+function chargeOut(b: Row) {
+  if (!b.charge_currency) return null;
+  const lines: ChargeLine[] = Array.isArray(b.charge_lines) ? b.charge_lines : [];
+  return {
+    currency: b.charge_currency,
+    rate: Number(b.charge_rate),
+    total: Number(b.charge_total),
+    ...(lines.length ? { total_minor: lines.reduce((s, l) => s + Number(l.amount_minor || 0), 0) } : {}),
+    lines,
+  };
+}
+
+/** The refund split of a paid booking that was cancelled. Same shape as the webhook's data.refund. */
+function refundOut(b: Row) {
+  if (b.status !== "cancelled" || b.payment_status !== "paid") return null;
+  return {
+    percent: Number(b.refund_percent ?? 100),
+    reason_code: b.refund_reason_code ?? "operations",
+    amount_usd: Number(b.refund_amount_usd ?? b.total_amount),
+    amount_charge: b.charge_currency ? { currency: b.charge_currency, total: Number(b.refund_amount_charge ?? b.charge_total) } : null,
+    host_keeps_usd: Number(b.refund_host_keeps_usd ?? 0),
+  };
+}
+const refundDue = (b: Row) => b.payment_status === "paid" && b.status === "cancelled" && Number(b.refund_percent ?? 100) > 0;
+
+function bookingOut(b: Row, ctx: Ctx) {
   return {
     id: b.id,
     object: "booking",
@@ -426,6 +514,8 @@ function bookingOut(b: any, ctx: Ctx) {
     payment_status: b.payment_status,
     hold_expires_at: b.payment_status === "paid" ? null : (b.hold_expires_at ?? null),
     amount: { currency: "USD", subtotal: Number(b.subtotal), service_fee: Number(b.service_fee), total: Number(b.total_amount) },
+    amount_charge: chargeOut(b),
+    refund: refundOut(b),
     cancellation_reason: b.cancellation_reason ?? null,
     created_at: b.created_at,
     updated_at: b.updated_at,
@@ -436,19 +526,26 @@ async function loadBooking(ctx: Ctx, id: string) {
   if (!isUuid(id)) throw new ApiError(404, "not_found", "No booking with this id");
   const { data } = await admin.from(table(ctx)).select(BOOKING_COLS).eq("id", id).eq("api_partner_id", ctx.partnerId).maybeSingle();
   if (!data) throw new ApiError(404, "not_found", "No booking with this id");
-  return data;
+  return data as Row;
 }
 
 async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[number, unknown]> {
   const input = readQuoteInput(b);
   const t = (b.traveler || {}) as Record<string, unknown>;
+  const name = clip(t.name, 120);
+  const email = clip(t.email, 200);
+  const rawPhone = clip(t.phone, 30);
+  const phone = rawPhone.replace(/[\s().-]/g, "").replace(/^00/, "+");
   const errors: Record<string, string> = {};
-  if (!clip(t.name, 120)) errors["traveler.name"] = "required";
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(clip(t.email, 200))) errors["traveler.email"] = "required, a valid email";
+  if (!name) errors["traveler.name"] = "required";
+  if (email && !EMAIL.test(email)) errors["traveler.email"] = "a valid email";
+  if (!email && !rawPhone) errors["traveler"] = "an email or a phone is required";
+  else if (!email && !E164.test(phone)) errors["traveler.phone"] = "an international number (E.164), e.g. +250788000000";
   if (b.external_reference != null && !/^[A-Za-z0-9._:-]{1,80}$/.test(String(b.external_reference))) errors.external_reference = "letters, numbers and . _ : - only, up to 80";
   if (Object.keys(errors).length) throw new ApiError(400, "validation_error", "Some fields are missing or not valid", errors);
+  const rate = await readCurrency(b.currency);
 
-  const { draft, quote } = await price(input);
+  const { draft, quote, charge } = await price(input, { rate });
   if (!quote.available) throw new ApiError(409, "not_available", "This date is not available", { reason: quote.unavailable_reason });
   if (!(draft.total_amount > 0)) throw new ApiError(422, "not_available", "This listing cannot be booked through the API (no price)");
 
@@ -466,19 +563,23 @@ async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[num
     booking_date: draft.booking_date,
     duration_days: draft.duration_days,
     guests: draft.guests,
-    traveler_name: clip(t.name, 120),
-    traveler_email: clip(t.email, 200),
-    traveler_phone: clip(t.phone, 30) || null,
+    traveler_name: name,
+    traveler_email: email,   // '' when the traveler has only a phone; never a made-up address
+    traveler_phone: E164.test(phone) ? phone : (rawPhone || null),
     special_requests: clip(b.special_requests, 2000),
     subtotal: draft.subtotal,
     service_fee: draft.service_fee,
     total_amount: draft.total_amount,
+    // The price in the charge currency is fixed now, for the life of the booking.
+    charge_currency: charge.currency,
+    charge_rate: charge.rate,
+    charge_total: charge.total,
+    charge_lines: charge.lines,
     status: "pending",
     payment_status: "pending",
     hold_expires_at: holdUntil,
   };
-  // deno-lint-ignore no-explicit-any
-  let inserted: any;
+  let inserted: Row;
   if (ctx.mode === "test") {
     const { data, error } = await admin.from("api_sandbox_bookings")
       .insert({ ...row, program_ids: draft.program_rows.map((p: { program_id: string }) => p.program_id) }).select(BOOKING_COLS).single();
@@ -503,10 +604,73 @@ async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[num
   return [201, bookingOut(inserted, ctx)];
 }
 
-// deno-lint-ignore no-explicit-any
-function conflictOr(error: any): Error {
+function conflictOr(error: Row): Error {
   if (error?.code === "23505") return new ApiError(409, "duplicate_external_reference", "A booking with this external_reference already exists");
   return error;
+}
+
+// ---------------------------------------------------------------------------
+// Payment
+// ---------------------------------------------------------------------------
+/** What must be paid in `currency`: USD, or the currency the booking was held in (at the stored rate). */
+async function expectedAmount(b: Row, currency: string, usd: number, chargeAmount: number | null): Promise<{ expected: number; tolerance: number }> {
+  if (currency === "USD") return { expected: usd, tolerance: 0.01 };
+  if (b.charge_currency) {
+    if (currency !== b.charge_currency) {
+      throw new ApiError(400, "validation_error", "Some fields are missing or not valid", { currency: `USD or ${b.charge_currency}, the currency this booking was held in` });
+    }
+    const r = await storedRate(b);
+    return { expected: Number(chargeAmount), tolerance: 1 / 10 ** (r?.minor_units ?? 0) };
+  }
+  // Bookings held before v1.1 have no stored rate: RWF at today's rate, as in v1.
+  if (currency !== "RWF") throw new ApiError(400, "validation_error", "Some fields are missing or not valid", { currency: "USD or RWF" });
+  return { expected: Math.round(usd * (await usdToRwf())), tolerance: 1 };
+}
+
+/** Live: one payments row per payment_reference, settled in one locked step. */
+async function settleLivePayment(ctx: Ctx, b: Row, ref: string, expected: number, currency: string, amount: number, what: string): Promise<string> {
+  const { data: existing } = await admin.from("payments").select("id, booking_id")
+    .eq("provider", "kivuride").eq("external_reference", ref).maybeSingle();
+  if (existing && existing.booking_id !== b.id) {
+    throw new ApiError(409, "payment_reference_used", "This payment_reference was already used for another booking");
+  }
+  let paymentId = existing?.id;
+  if (!paymentId) {
+    const { data: pay, error } = await admin.from("payments").insert({
+      booking_id: b.id,
+      booking_ref: b.booking_ref,
+      provider: "kivuride",
+      external_reference: ref,
+      amount: expected,
+      currency,
+      status: "pending",
+      description: `${what} paid to ${ctx.partnerName}, ref ${ref}`,
+    }).select("id").single();
+    if (error) {
+      if (error.code === "23505") throw new ApiError(409, "payment_reference_used", "This payment_reference was already used");
+      throw error;
+    }
+    paymentId = pay.id;
+  }
+  const { data: result, error: settleErr } = await admin.rpc("fn_settle_payment", {
+    p_payment_id: paymentId, p_provider_tx: ref, p_paid_amount: amount, p_paid_currency: currency,
+  });
+  if (settleErr) throw settleErr;
+  if (result === "needs_refund") throw new ApiError(409, "booking_cancelled", "This booking was cancelled; refund the traveler");
+  if (result === "invalid") throw new ApiError(422, "amount_mismatch", "The amount does not match");
+  return String(result);
+}
+
+/** True when this payment_reference already paid this booking or one of its changes (a retry). */
+async function alreadyUsedHere(ctx: Ctx, bookingId: string, ref: string): Promise<boolean> {
+  const { data: ch } = await admin.from("booking_changes").select("id").eq("booking_id", bookingId).eq("payment_reference", ref).limit(1);
+  if (ch?.length) return true;
+  if (ctx.mode === "test") {
+    const { data } = await admin.from("api_sandbox_bookings").select("payment_reference").eq("id", bookingId).maybeSingle();
+    return data?.payment_reference === ref;
+  }
+  const { data } = await admin.from("payments").select("id").eq("booking_id", bookingId).eq("provider", "kivuride").eq("external_reference", ref).limit(1);
+  return !!data?.length;
 }
 
 async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promise<[number, unknown]> {
@@ -515,20 +679,23 @@ async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promi
   const amount = Number(b.amount);
   const errors: Record<string, string> = {};
   if (!/^[A-Za-z0-9._:-]{3,100}$/.test(ref)) errors.payment_reference = "required, your payment reference";
-  if (!["USD", "RWF"].includes(currency)) errors.currency = "USD or RWF";
+  if (!/^[A-Z]{3}$/.test(currency)) errors.currency = "required: USD, or the currency the booking was held in";
   if (!(amount > 0)) errors.amount = "required, the amount you collected";
   if (Object.keys(errors).length) throw new ApiError(400, "validation_error", "Some fields are missing or not valid", errors);
 
   const booking = await loadBooking(ctx, id);
-  if (booking.payment_status === "paid") return [200, bookingOut(booking, ctx)];
+  if (booking.payment_status === "paid") {
+    // A paid booking with a guest increase waiting: this pays the difference.
+    const change = await pendingChange(ctx, id);
+    if (!change || await alreadyUsedHere(ctx, id, ref)) return [200, bookingOut(booking, ctx)];
+    return await payChange(ctx, booking, change, ref, currency, amount);
+  }
   if (booking.status === "cancelled") {
     throw new ApiError(409, "booking_cancelled", booking.cancellation_reason === "Not paid within the hold time"
       ? "The hold ended before payment; make a new booking" : "This booking is cancelled");
   }
-  const totalUsd = Number(booking.total_amount);
-  const rate = await usdToRwf();
-  const expected = currency === "USD" ? totalUsd : Math.round(totalUsd * rate);
-  if (amount + (currency === "USD" ? 0.01 : 1) < expected) {
+  const { expected, tolerance } = await expectedAmount(booking, currency, Number(booking.total_amount), booking.charge_total == null ? null : Number(booking.charge_total));
+  if (amount + tolerance < expected) {
     throw new ApiError(422, "amount_mismatch", `The booking costs ${expected} ${currency}; ${amount} ${currency} is not enough`, { expected, currency });
   }
 
@@ -539,67 +706,220 @@ async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promi
     if (error) throw error;
     return [200, bookingOut(data ?? (await loadBooking(ctx, id)), ctx)];
   }
-
-  // Live: a payment row from Kivu Ride, settled in one locked step.
-  const { data: existing } = await admin.from("payments").select("id")
-    .eq("provider", "kivuride").eq("external_reference", ref).maybeSingle();
-  let paymentId = existing?.id;
-  if (!paymentId) {
-    const { data: pay, error } = await admin.from("payments").insert({
-      booking_id: id,
-      booking_ref: booking.booking_ref,
-      provider: "kivuride",
-      external_reference: ref,
-      amount: expected,
-      currency,
-      status: "pending",
-      description: `Paid to Kivu Ride (${ctx.partnerName}), ref ${ref}`,
-    }).select("id").single();
-    if (error) throw conflictOr(error);
-    paymentId = pay.id;
-  }
-  const { data: result, error: settleErr } = await admin.rpc("fn_settle_payment", {
-    p_payment_id: paymentId, p_provider_tx: ref, p_paid_amount: amount, p_paid_currency: currency,
-  });
-  if (settleErr) throw settleErr;
-  if (result === "needs_refund") throw new ApiError(409, "booking_cancelled", "This booking was cancelled; refund the traveler");
-  if (result === "invalid") throw new ApiError(422, "amount_mismatch", "The amount does not match the booking");
+  await settleLivePayment(ctx, booking, ref, expected, currency, amount, "Booking");
   return [200, bookingOut(await loadBooking(ctx, id), ctx)];
 }
 
-async function cancelBooking(ctx: Ctx, id: string, b: Record<string, unknown>): Promise<[number, unknown]> {
-  const booking = await loadBooking(ctx, id);
-  if (booking.status === "cancelled") return [200, bookingOut(booking, ctx)];
-  if (booking.status === "completed") throw new ApiError(409, "booking_completed", "A completed booking cannot be cancelled");
-  const { data, error } = await admin.from(table(ctx)).update({
-    status: "cancelled",
-    cancelled_at: new Date().toISOString(),
-    cancelled_by: "partner_api",
-    cancellation_reason: clip(b.reason, 500) || "Cancelled by the partner",
-    updated_at: new Date().toISOString(),
-  }).eq("id", id).eq("api_partner_id", ctx.partnerId).neq("status", "cancelled").select(BOOKING_COLS).maybeSingle();
-  if (error) throw error;
-  const out = bookingOut(data ?? (await loadBooking(ctx, id)), ctx);
-  return [200, { ...out, refund_due: booking.payment_status === "paid" }];
+// ---------------------------------------------------------------------------
+// Cancel, with the refund split
+// ---------------------------------------------------------------------------
+/** What the host (or attraction and guide) keep of a paid booking when `keep` of it is not refunded. */
+async function providersKeep(ctx: Ctx, b: Row, keep: number): Promise<number> {
+  if (keep <= 0) return 0;
+  if (ctx.mode === "live") {
+    const { data: l } = await admin.from("payout_ledger").select("host_earning, partner_earning, guide_earning, institution_earning")
+      .eq("booking_id", b.id).eq("status", "active").maybeSingle();
+    if (l) {
+      return round2([l.host_earning, l.partner_earning, l.guide_earning, l.institution_earning]
+        .reduce((s: number, v: unknown) => s + round2(Number(v || 0) * keep), 0));
+    }
+  }
+  const total = Number(b.total_amount);
+  return round2((total - round2(total * (await commissionRate()))) * keep);
 }
 
-async function moveBooking(ctx: Ctx, id: string, b: Record<string, unknown>) {
-  if (!isDate(b.date) || String(b.date) < today()) throw new ApiError(400, "validation_error", "date is required (YYYY-MM-DD), today or later");
-  const booking = await loadBooking(ctx, id);
-  if (!["pending", "confirmed"].includes(booking.status)) throw new ApiError(409, "not_changeable", `A ${booking.status} booking cannot be moved`);
-  if (booking.booking_date === b.date) return bookingOut(booking, ctx);
-  const listing = await loadListing(booking.item_id);
-  const avail = await checkAvailability(listing, String(b.date), booking.guests);
-  if (!avail.available) throw new ApiError(409, "not_available", "The new date is not available", { reason: avail.reason });
-  if (ctx.mode === "live") {
-    // booking_date is a protected field: the service role moves it.
-    const { error } = await admin.rpc("fn_api_move_booking", { p_booking_id: id, p_partner_id: ctx.partnerId, p_date: b.date });
-    if (error) throw error;
-  } else {
-    const { error } = await admin.from("api_sandbox_bookings").update({ booking_date: b.date, updated_at: new Date().toISOString() }).eq("id", id);
-    if (error) throw error;
+async function cancelBooking(ctx: Ctx, id: string, b: Record<string, unknown>): Promise<[number, unknown]> {
+  const reasonCode = b.reason_code == null || b.reason_code === "" ? "traveler" : String(b.reason_code);
+  if (!REASON_CODES.includes(reasonCode)) {
+    throw new ApiError(400, "validation_error", "Some fields are missing or not valid", { reason_code: `one of: ${REASON_CODES.join(", ")}` });
   }
-  return bookingOut(await loadBooking(ctx, id), ctx);
+  const booking = await loadBooking(ctx, id);
+  if (booking.status === "cancelled") return [200, { ...bookingOut(booking, ctx), refund_due: refundDue(booking) }];
+  if (booking.status === "completed") throw new ApiError(409, "booking_completed", "A completed booking cannot be cancelled");
+
+  const now = new Date().toISOString();
+  // deno-lint-ignore no-explicit-any
+  const fields: Record<string, any> = {
+    status: "cancelled",
+    cancelled_at: now,
+    cancelled_by: "partner_api",
+    cancellation_reason: clip(b.reason, 500) || "Cancelled by the partner",
+    updated_at: now,
+  };
+  if (booking.payment_status === "paid") {
+    const hoursBefore = (startOf(booking.booking_date) - Date.now()) / 3600_000;
+    const { data: pctRaw, error } = await admin.rpc("fn_api_refund_percent", {
+      p_partner_id: ctx.partnerId, p_hours_before: Math.round(hoursBefore * 100) / 100, p_reason_code: reasonCode,
+    });
+    if (error) throw error;
+    const pct = Math.min(100, Math.max(0, Number(pctRaw ?? 100)));
+    const total = Number(booking.total_amount);
+    fields.refund_percent = pct;
+    fields.refund_reason_code = reasonCode;
+    fields.refund_amount_usd = round2(total * pct / 100);
+    const r = await storedRate(booking);
+    if (r) fields.refund_amount_charge = fromMinor(Math.round(minorOf(Number(booking.charge_total), r.minor_units) * pct / 100), r.minor_units);
+    fields.refund_host_keeps_usd = await providersKeep(ctx, booking, 1 - pct / 100);
+  }
+  // The payout ledger reverses only the refunded share (trigger on bookings, live only).
+  const { data, error } = await admin.from(table(ctx)).update(fields)
+    .eq("id", id).eq("api_partner_id", ctx.partnerId).neq("status", "cancelled").select(BOOKING_COLS).maybeSingle();
+  if (error) throw error;
+  await admin.from("booking_changes").update({ status: "cancelled" }).eq("booking_id", id).eq("status", "pending");
+  const after = data ?? (await loadBooking(ctx, id));
+  return [200, { ...bookingOut(after, ctx), refund_due: refundDue(after) }];
+}
+
+// ---------------------------------------------------------------------------
+// Changes: move the date, change the number of guests
+// ---------------------------------------------------------------------------
+function changeOut(c: Row, paid: boolean) {
+  const usd = Number(c.amount_usd);
+  const charge = c.charge_currency ? { currency: c.charge_currency, total: Number(c.amount_charge) } : null;
+  const abs = (x: { currency: string; total: number } | null) => x ? { ...x, total: Math.abs(x.total) } : null;
+  return {
+    id: c.id,
+    object: "booking_change",
+    kind: c.kind,
+    status: c.status,
+    guests_from: c.old_guests,
+    guests_to: c.new_guests,
+    difference: { usd, charge },
+    amount_due: usd > 0 && c.status === "pending" ? { usd, charge } : null,
+    refund_due_amount: usd < 0 && paid && c.status === "applied" ? { usd: Math.abs(usd), charge: abs(charge) } : null,
+    expires_at: c.expires_at ?? null,
+    payment_reference: c.payment_reference ?? null,
+    created_at: c.created_at,
+    applied_at: c.applied_at ?? null,
+  };
+}
+
+/** The guest change waiting for payment, if any (one that ran out is closed here). */
+async function pendingChange(ctx: Ctx, bookingId: string): Promise<Row | null> {
+  const { data } = await admin.from("booking_changes").select("*")
+    .eq("booking_id", bookingId).eq("mode", ctx.mode).eq("status", "pending").maybeSingle();
+  if (!data) return null;
+  if (data.expires_at && Date.parse(data.expires_at) < Date.now()) {
+    await admin.rpc("fn_api_apply_booking_change", { p_change_id: data.id, p_payment_reference: null }); // marks it expired
+    return null;
+  }
+  return data;
+}
+
+async function payChange(ctx: Ctx, booking: Row, change: Row, ref: string, currency: string, amount: number): Promise<[number, unknown]> {
+  const { expected, tolerance } = await expectedAmount(booking, currency, Number(change.amount_usd), change.amount_charge == null ? null : Number(change.amount_charge));
+  if (amount + tolerance < expected) {
+    throw new ApiError(422, "amount_mismatch", `The guest change costs ${expected} ${currency}; ${amount} ${currency} is not enough`,
+      { expected, currency, change_id: change.id });
+  }
+  if (ctx.mode === "live") await settleLivePayment(ctx, booking, ref, expected, currency, amount, "Guest change");
+  const { data: status, error } = await admin.rpc("fn_api_apply_booking_change", { p_change_id: change.id, p_payment_reference: ref });
+  if (error) throw error;
+  if (status !== "applied") {
+    throw new ApiError(409, "change_expired", "The guest change ended before it was paid; refund the difference. The booking is unchanged.",
+      { change_id: change.id, status });
+  }
+  const { data: c } = await admin.from("booking_changes").select("*").eq("id", change.id).single();
+  return [200, { ...bookingOut(await loadBooking(ctx, booking.id), ctx), change: changeOut(c, true) }];
+}
+
+async function changeGuests(ctx: Ctx, booking: Row, guests: number) {
+  const paid = booking.payment_status === "paid";
+  const waiting = await pendingChange(ctx, booking.id);
+  if (waiting) {
+    if (waiting.new_guests === guests) return changeOut(waiting, paid);
+    if (guests === booking.guests) {
+      // Back to the current number: drop the change that was waiting for payment.
+      const { data } = await admin.from("booking_changes").update({ status: "cancelled" }).eq("id", waiting.id).eq("status", "pending").select("*").maybeSingle();
+      return changeOut(data ?? { ...waiting, status: "cancelled" }, paid);
+    }
+    throw new ApiError(409, "change_pending", `A change to ${waiting.new_guests} guests is waiting for payment until ${waiting.expires_at}. Pay it, or send the current number of guests to drop it.`,
+      { change_id: waiting.id });
+  }
+  if (guests === booking.guests) return null;
+
+  let programIds: string[] = [];
+  if (ctx.mode === "test") {
+    const { data } = await admin.from("api_sandbox_bookings").select("program_ids").eq("id", booking.id).maybeSingle();
+    programIds = data?.program_ids ?? [];
+  } else {
+    const { data } = await admin.from("booking_programs").select("program_id").eq("booking_id", booking.id);
+    programIds = (data || []).map((p) => p.program_id);
+  }
+  const rate = await storedRate(booking);
+  // Priced like a new booking, converted at the rate fixed when the booking was held.
+  const { draft, quote, charge } = await price({
+    listing_id: booking.item_id, date: booking.booking_date, guests, duration_days: booking.duration_days,
+    program_ids: programIds, guide_id: booking.guide_id,
+  }, { rate: rate ?? undefined, extraGuests: guests - booking.guests });
+  if (!quote.available) throw new ApiError(409, "not_available", "There is no room for more guests that day", { reason: quote.unavailable_reason });
+
+  const diffUsd = round2(draft.total_amount - Number(booking.total_amount));
+  const diffCharge = rate ? fromMinor(charge.total_minor - minorOf(Number(booking.charge_total), rate.minor_units), rate.minor_units) : null;
+  const needsPayment = paid && diffUsd > 0;
+  const { data: c, error } = await admin.from("booking_changes").insert({
+    mode: ctx.mode,
+    booking_id: booking.id,
+    api_partner_id: ctx.partnerId,
+    old_guests: booking.guests,
+    new_guests: guests,
+    new_subtotal: draft.subtotal,
+    new_service_fee: draft.service_fee,
+    new_total_usd: draft.total_amount,
+    amount_usd: diffUsd,
+    charge_currency: rate?.currency ?? null,
+    charge_rate: rate?.per_usd ?? null,
+    new_charge_total: rate ? charge.total : null,
+    amount_charge: diffCharge,
+    new_charge_lines: rate ? charge.lines : null,
+    expires_at: needsPayment ? new Date(Date.now() + HOLD_MINUTES * 60_000).toISOString() : null,
+  }).select("*").single();
+  if (error) {
+    if (error.code === "23505") throw new ApiError(409, "change_pending", "Another change to this booking is waiting for payment");
+    throw error;
+  }
+  if (needsPayment) return changeOut(c, paid);   // waits for mark-paid with the difference
+  const { error: applyErr } = await admin.rpc("fn_api_apply_booking_change", { p_change_id: c.id, p_payment_reference: null });
+  if (applyErr) throw applyErr;
+  const { data: done } = await admin.from("booking_changes").select("*").eq("id", c.id).single();
+  return changeOut(done, paid);
+}
+
+async function updateBooking(ctx: Ctx, id: string, b: Record<string, unknown>) {
+  const wantsDate = b.date != null;
+  const wantsGuests = b.guests != null;
+  const errors: Record<string, string> = {};
+  if (!wantsDate && !wantsGuests) errors.date = "send date (YYYY-MM-DD) and/or guests";
+  if (wantsDate && (!isDate(b.date) || String(b.date) < today())) errors.date = "YYYY-MM-DD, today or later";
+  if (wantsGuests && (!Number.isInteger(b.guests) || (b.guests as number) < 1 || (b.guests as number) > 50)) errors.guests = "a whole number from 1 to 50";
+  if (Object.keys(errors).length) throw new ApiError(400, "validation_error", "Some fields are missing or not valid", errors);
+
+  let booking = await loadBooking(ctx, id);
+  if (!["pending", "confirmed"].includes(booking.status)) throw new ApiError(409, "not_changeable", `A ${booking.status} booking cannot be changed`);
+
+  if (wantsDate && booking.booking_date !== b.date) {
+    const listing = await loadListing(booking.item_id);
+    const avail = await checkAvailability(listing, String(b.date), booking.guests);
+    if (!avail.available) throw new ApiError(409, "not_available", "The new date is not available", { reason: avail.reason });
+    if (ctx.mode === "live") {
+      // booking_date is a protected field: the service role moves it. The stored charge does not change.
+      const { error } = await admin.rpc("fn_api_move_booking", { p_booking_id: id, p_partner_id: ctx.partnerId, p_date: b.date });
+      if (error) throw error;
+    } else {
+      const { error } = await admin.from("api_sandbox_bookings").update({ booking_date: b.date, updated_at: new Date().toISOString() }).eq("id", id);
+      if (error) throw error;
+    }
+    booking = await loadBooking(ctx, id);
+  }
+  const change = wantsGuests ? await changeGuests(ctx, booking, b.guests as number) : null;
+  const out = bookingOut(await loadBooking(ctx, id), ctx);
+  return change ? { ...out, change } : out;
+}
+
+async function getBooking(ctx: Ctx, id: string) {
+  const booking = await loadBooking(ctx, id);
+  const waiting = ["pending", "confirmed"].includes(booking.status) ? await pendingChange(ctx, id) : null;
+  return { ...bookingOut(booking, ctx), pending_change: waiting ? changeOut(waiting, booking.payment_status === "paid") : null };
 }
 
 async function listBookings(ctx: Ctx, url: URL) {
@@ -614,6 +934,17 @@ async function listBookings(ctx: Ctx, url: URL) {
   const { data, count, error } = await q.range(offset, offset + limit - 1);
   if (error) throw error;
   return { object: "list", data: (data || []).map((x) => bookingOut(x, ctx)), total: count || 0, limit, offset, has_more: offset + (data?.length || 0) < (count || 0) };
+}
+
+// ---------------------------------------------------------------------------
+// Settlement statement
+// ---------------------------------------------------------------------------
+async function settlements(ctx: Ctx, url: URL) {
+  const from = url.searchParams.get("from") || "";
+  const to = url.searchParams.get("to") || "";
+  if (!isDate(from) || !isDate(to) || to < from) throw new ApiError(400, "validation_error", "from and to are required dates (YYYY-MM-DD), to on or after from");
+  if ((Date.parse(to) - Date.parse(from)) / 86400_000 > 92) throw new ApiError(400, "validation_error", "Ask for at most 93 days at a time");
+  return await settlementStatement({ partnerId: ctx.partnerId, mode: ctx.mode, from, to });
 }
 
 // ---------------------------------------------------------------------------
@@ -660,14 +991,16 @@ Deno.serve(async (req: Request) => {
     } else if (m === "GET" && a === "listings" && id && action === "availability") {
       res = respond(200, await availabilityRange(id, url));
     } else if (m === "POST" && a === "quotes" && !id) {
-      res = respond(200, (await price(readQuoteInput(await readJson(req)))).quote);
+      const body = await readJson(req);
+      const input = readQuoteInput(body);
+      res = respond(200, (await price(input, { rate: await readCurrency(body.currency) })).quote);
     } else if (m === "POST" && a === "bookings" && !id) {
       const body = await readJson(req);
       res = await idempotent(ctx, path, body, () => createBooking(ctx, body));
     } else if (m === "GET" && a === "bookings" && !id) {
       res = respond(200, await listBookings(ctx, url));
     } else if (m === "GET" && a === "bookings" && id && !action) {
-      res = respond(200, bookingOut(await loadBooking(ctx, id), ctx));
+      res = respond(200, await getBooking(ctx, id));
     } else if (m === "POST" && a === "bookings" && id && action === "mark-paid") {
       const body = await readJson(req);
       res = await idempotent(ctx, path, body, () => markPaid(ctx, id, body));
@@ -675,7 +1008,9 @@ Deno.serve(async (req: Request) => {
       const body = await readJson(req);
       res = await idempotent(ctx, path, body, () => cancelBooking(ctx, id, body));
     } else if (m === "PATCH" && a === "bookings" && id && !action) {
-      res = respond(200, await moveBooking(ctx, id, await readJson(req)));
+      res = respond(200, await updateBooking(ctx, id, await readJson(req)));
+    } else if (m === "GET" && a === "settlements" && !id) {
+      res = respond(200, await settlements(ctx, url));
     } else {
       throw new ApiError(404, "not_found", `No endpoint ${m} ${path}`);
     }

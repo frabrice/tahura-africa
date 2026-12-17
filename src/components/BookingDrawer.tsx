@@ -294,8 +294,8 @@ export function BookingDrawer({
 
   const transportTotal = transportFare?.total_fare || 0;
   const totalPrice = priceMin * guests;
-  const serviceFee = Math.round(totalPrice * 0.1);
-  const grandTotal = totalPrice + serviceFee + (addTransport ? Math.round(transportTotal / RWF_TO_USD_RATE) : 0);
+  const serviceFee = Math.round(totalPrice * 0.1 * 100) / 100; // cents, the same rule as the server
+  const grandTotal = Math.round((totalPrice + serviceFee + (addTransport ? Math.round(transportTotal / RWF_TO_USD_RATE) : 0)) * 100) / 100;
 
   const sessionLabel = selectedSession ? SESSION_LABELS[selectedSession].label : null;
 
@@ -1078,7 +1078,7 @@ export function BookingDrawer({
                   </div>
                   <div className="flex items-center justify-between text-sm">
                     <span className="text-neutral-500">Service Fee (10%)</span>
-                    <span className="font-medium text-neutral-900">${serviceFee}</span>
+                    <span className="font-medium text-neutral-900">${serviceFee.toFixed(2)}</span>
                   </div>
                   {addTransport && transportFare && (
                     <div className="flex items-center justify-between text-sm">
@@ -1091,7 +1091,7 @@ export function BookingDrawer({
                   )}
                   <div className="pt-3 border-t border-neutral-200 flex items-center justify-between">
                     <span className="font-semibold text-neutral-900">Total</span>
-                    <span className="text-xl font-bold text-neutral-900">${grandTotal}</span>
+                    <span className="text-xl font-bold text-neutral-900">${grandTotal.toFixed(2)}</span>
                   </div>
                 </div>
 
@@ -1120,7 +1120,7 @@ export function BookingDrawer({
                 <div className="bg-neutral-50 rounded-lg p-4 border border-neutral-200">
                   <div className="flex items-center justify-between mb-1.5">
                     <span className="text-sm text-neutral-500">Total Amount</span>
-                    <span className="text-xl font-bold text-neutral-900">${grandTotal}</span>
+                    <span className="text-xl font-bold text-neutral-900">${grandTotal.toFixed(2)}</span>
                   </div>
                   <p className="text-xs text-neutral-400">
                     {(() => {
@@ -1227,7 +1227,7 @@ export function BookingDrawer({
                       {saving ? (
                         <><Loader2 className="w-4 h-4 animate-spin" /> Preparing…</>
                       ) : paymentMethod === 'flutterwave_card' || paymentMethod === 'card' ? (
-                        <><CreditCard className="w-4 h-4" /> Proceed to Pay ${grandTotal}</>
+                        <><CreditCard className="w-4 h-4" /> Proceed to Pay ${grandTotal.toFixed(2)}</>
                       ) : paymentMethod === 'flutterwave_momo' ? (
                         <><Smartphone className="w-4 h-4" /> Pay with Mobile Money</>
                       ) : (paymentMethod === 'mtn_momo' || paymentMethod === 'airtel_money') ? (
@@ -1295,7 +1295,7 @@ export function BookingDrawer({
                   )}
                   <div className="flex justify-between text-sm pt-3 border-t border-neutral-200 gap-4">
                     <span className="text-neutral-500 flex-shrink-0">Total Paid</span>
-                    <span className="text-lg font-bold text-neutral-900">${grandTotal}</span>
+                    <span className="text-lg font-bold text-neutral-900">${grandTotal.toFixed(2)}</span>
                   </div>
                 </div>
 
