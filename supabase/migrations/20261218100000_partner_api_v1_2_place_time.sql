@@ -10,6 +10,7 @@
 --   access             jsonb {needs_4x4, vehicle_entry, notes}
 --   return_same_place  boolean, default true
 --   bookings.start_time / api_sandbox_bookings.start_time  the time the booking was made for
+--   host_contact {name, phone} on a confirmed or paid booking (never on listings), for the partner's driver
 
 -- ============================================================
 -- 1. Validators (used by CHECK constraints)
@@ -131,10 +132,60 @@ GRANT EXECUTE ON FUNCTION public.fn_valid_hhmm(text), public.fn_valid_meeting_po
   public.fn_valid_access(jsonb), public.fn_valid_session_times(jsonb) TO anon, authenticated, service_role;
 
 -- ============================================================
--- 4. Webhook payload: same as v1.1, plus start_time
+-- 4. Host contact for the partner's driver
+-- ============================================================
+-- A phone as E.164, or NULL. Rwandan local numbers (07…) get +250.
+CREATE OR REPLACE FUNCTION public.fn_api_e164(p text)
+RETURNS text LANGUAGE sql IMMUTABLE AS $$
+  SELECT CASE
+    WHEN v ~ '^\+[1-9][0-9]{7,14}$' THEN v
+    WHEN v ~ '^07[0-9]{8}$' THEN '+250' || substr(v, 2)
+    WHEN v ~ '^2507[0-9]{8}$' THEN '+' || v
+    ELSE NULL END
+  FROM (SELECT regexp_replace(regexp_replace(coalesce(p, ''), '[\s().-]', '', 'g'), '^00', '+') AS v) x;
+$$;
+
+-- Who the driver calls: the host of a listing, else the listing's partner; for an attraction, its own
+-- phone, else its account's. Only for a booking that is confirmed, completed or paid, and not cancelled:
+-- a pending hold gets NULL. Never used for listings.
+CREATE OR REPLACE FUNCTION public.fn_api_host_contact(p_row jsonb)
+RETURNS jsonb LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = public AS $$
+DECLARE
+  v_name text;
+  v_phone text;
+  v_id uuid;
+BEGIN
+  IF p_row->>'status' = 'cancelled'
+     OR NOT (p_row->>'status' IN ('confirmed', 'completed') OR p_row->>'payment_status' = 'paid') THEN
+    RETURN NULL;
+  END IF;
+  BEGIN
+    IF p_row->>'institution_id' IS NOT NULL THEN
+      v_id := (p_row->>'institution_id')::uuid;
+      SELECT i.name, coalesce(fn_api_e164(i.phone), fn_api_e164(u.phone)) INTO v_name, v_phone
+        FROM institution_profiles i LEFT JOIN portal_users u ON u.id = i.portal_user_id
+       WHERE i.portal_user_id = v_id;
+    ELSE
+      IF p_row->>'host_id' IS NOT NULL THEN
+        SELECT h.name, fn_api_e164(h.phone) INTO v_name, v_phone FROM partner_hosts h WHERE h.id = (p_row->>'host_id')::uuid;
+      END IF;
+      IF v_phone IS NULL AND p_row->>'partner_id' IS NOT NULL THEN
+        SELECT coalesce(v_name, u.name), fn_api_e164(u.phone) INTO v_name, v_phone FROM portal_users u WHERE u.id = (p_row->>'partner_id')::uuid;
+      END IF;
+    END IF;
+  EXCEPTION WHEN invalid_text_representation THEN RETURN NULL;
+  END;
+  IF v_phone IS NULL THEN RETURN NULL; END IF;
+  RETURN jsonb_build_object('name', v_name, 'phone', v_phone);
+END $$;
+REVOKE ALL ON FUNCTION public.fn_api_e164(text), public.fn_api_host_contact(jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.fn_api_e164(text), public.fn_api_host_contact(jsonb) TO service_role;
+
+-- ============================================================
+-- 5. Webhook payload: same as v1.1, plus start_time and host_contact
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.fn_api_booking_payload(p_row jsonb, p_mode text)
-RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
+RETURNS jsonb LANGUAGE sql STABLE AS $$
   SELECT jsonb_build_object(
     'id', p_row->>'id',
     'object', 'booking',
@@ -170,6 +221,7 @@ RETURNS jsonb LANGUAGE sql IMMUTABLE AS $$
         'total', coalesce((p_row->>'refund_amount_charge')::numeric, (p_row->>'charge_total')::numeric)) END,
       'host_keeps_usd', coalesce((p_row->>'refund_host_keeps_usd')::numeric, 0)) END,
     'cancellation_reason', p_row->>'cancellation_reason',
+    'host_contact', public.fn_api_host_contact(p_row),
     'created_at', p_row->>'created_at',
     'updated_at', p_row->>'updated_at');
 $$;

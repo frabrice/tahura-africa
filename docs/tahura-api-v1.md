@@ -19,6 +19,7 @@ Where and when a visit happens, so you can bundle the ride. Every field is optio
 | **Return point**: `return_same_place` (default `true`) | listings, programs |
 | A booking is made **for a start time**: send `start_time`, or get the listing's first one | quotes, bookings, webhooks |
 | Refund hours count to the booking's `start_time` (08:00 Kigali when it has none) | `cancel` |
+| **Host contact** for your driver: `host_contact` {name, phone}, on confirmed or paid bookings only | `GET /v1/bookings/{id}`, `mark-paid`, webhooks |
 
 See [Where and when (v1.2)](#where-and-when-v12) under `GET /v1/listings`.
 
@@ -315,6 +316,19 @@ Needs an `Idempotency-Key`.
 - If the booking is paid and a guest increase is waiting, this call pays the difference (see `PATCH` below).
 
 It returns the booking with `status: "confirmed"` and `payment_status: "paid"`.
+
+#### Host contact (v1.2)
+
+`GET /v1/bookings/{id}`, the `mark-paid` answer and every booking webhook carry `host_contact`: who your driver calls on the day.
+
+```json
+"host_contact": { "name": "Jean Bosco", "phone": "+250788123456" }
+```
+
+- It is set only when the booking is **confirmed or paid**, and not cancelled. A pending hold, and a cancelled booking, get `null`. It is also `null` when Tahura has no usable phone on file.
+- `phone` is E.164. For a listing it is the host's phone (else the listing's partner); for an attraction, the attraction's contact phone.
+- It is never on `GET /v1/listings` and not on `GET /v1/bookings` (the list): fetch the single booking.
+- **Show it only to the driver assigned to that trip, and only during the trip.** Do not show it to the traveler, store it beyond the trip, or use it for anything else. Hosts are told in their portal that their phone is shared with the Kivu Ride driver taking their guest.
 
 ### `GET /v1/bookings/{id}` and `GET /v1/bookings`
 

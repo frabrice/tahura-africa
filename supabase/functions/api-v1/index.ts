@@ -582,7 +582,7 @@ async function availabilityRange(id: string, url: URL) {
 // Bookings
 // ---------------------------------------------------------------------------
 const table = (ctx: Ctx) => ctx.mode === "test" ? "api_sandbox_bookings" : "bookings";
-const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, start_time, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, cancelled_at, created_at, updated_at, api_partner_id, guide_id, charge_currency, charge_rate, charge_total, charge_lines, refund_percent, refund_reason_code, refund_amount_usd, refund_amount_charge, refund_host_keeps_usd";
+const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, start_time, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, cancelled_at, created_at, updated_at, api_partner_id, guide_id, charge_currency, charge_rate, charge_total, charge_lines, refund_percent, refund_reason_code, refund_amount_usd, refund_amount_charge, refund_host_keeps_usd, host_id, institution_id, partner_id";
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // deno-lint-ignore no-explicit-any
@@ -613,6 +613,19 @@ function refundOut(b: Row) {
   };
 }
 const refundDue = (b: Row) => b.payment_status === "paid" && b.status === "cancelled" && Number(b.refund_percent ?? 100) > 0;
+
+/**
+ * v1.2: who the driver calls, {name, phone (E.164)}. Only on a confirmed or paid booking that is not
+ * cancelled, else null. Never on listings. Kivu Ride shows it only to the assigned driver, during the trip.
+ */
+async function hostContact(b: Row): Promise<{ name: string | null; phone: string } | null> {
+  const { data, error } = await admin.rpc("fn_api_host_contact", { p_row: b });
+  if (error) { console.error("host_contact", error.message); return null; }
+  return data ?? null;
+}
+async function bookingWithContact(b: Row, ctx: Ctx) {
+  return { ...bookingOut(b, ctx), host_contact: await hostContact(b) };
+}
 
 function bookingOut(b: Row, ctx: Ctx) {
   return {
@@ -807,7 +820,7 @@ async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promi
   if (booking.payment_status === "paid") {
     // A paid booking with a guest increase waiting: this pays the difference.
     const change = await pendingChange(ctx, id);
-    if (!change || await alreadyUsedHere(ctx, id, ref)) return [200, bookingOut(booking, ctx)];
+    if (!change || await alreadyUsedHere(ctx, id, ref)) return [200, await bookingWithContact(booking, ctx)];
     return await payChange(ctx, booking, change, ref, currency, amount);
   }
   if (booking.status === "cancelled") {
@@ -824,10 +837,10 @@ async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promi
       payment_status: "paid", status: "confirmed", payment_reference: ref, updated_at: new Date().toISOString(),
     }).eq("id", id).eq("payment_status", "pending").select(BOOKING_COLS).maybeSingle();
     if (error) throw error;
-    return [200, bookingOut(data ?? (await loadBooking(ctx, id)), ctx)];
+    return [200, await bookingWithContact(data ?? (await loadBooking(ctx, id)), ctx)];
   }
   await settleLivePayment(ctx, booking, ref, expected, currency, amount, "Booking");
-  return [200, bookingOut(await loadBooking(ctx, id), ctx)];
+  return [200, await bookingWithContact(await loadBooking(ctx, id), ctx)];
 }
 
 // ---------------------------------------------------------------------------
@@ -1039,7 +1052,7 @@ async function updateBooking(ctx: Ctx, id: string, b: Record<string, unknown>) {
 async function getBooking(ctx: Ctx, id: string) {
   const booking = await loadBooking(ctx, id);
   const waiting = ["pending", "confirmed"].includes(booking.status) ? await pendingChange(ctx, id) : null;
-  return { ...bookingOut(booking, ctx), pending_change: waiting ? changeOut(waiting, booking.payment_status === "paid") : null };
+  return { ...(await bookingWithContact(booking, ctx)), pending_change: waiting ? changeOut(waiting, booking.payment_status === "paid") : null };
 }
 
 async function listBookings(ctx: Ctx, url: URL) {
