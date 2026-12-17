@@ -12,6 +12,9 @@ import { settlementCsv, settlementStatement } from "../_shared/settlements.ts";
 // ===========================================================================
 
 const ADMIN_SECRET = Deno.env.get("TAHURA_API_ADMIN_SECRET") || "";
+// The every-minute pg_cron job uses its own secret, which can only run "dispatch".
+// That keeps the master secret (which can make live keys) out of the database.
+const DISPATCH_SECRET = Deno.env.get("TAHURA_API_DISPATCH_SECRET") || "";
 const EVENTS = ["booking.created", "booking.paid", "booking.updated", "booking.cancelled", "booking.expired"];
 
 const out = (status: number, body: unknown) =>
@@ -49,8 +52,14 @@ function safeWebhookUrl(raw: unknown): string | null {
 
 Deno.serve(async (req: Request) => {
   if (req.method !== "POST") return bad("Method not allowed", 405);
-  if (!(await underLimit(`api-admin:${clientIp(req)}`, 60, 60))) return bad("Too many requests", 429);
-  if (!ADMIN_SECRET || !safeEqual(req.headers.get("X-Admin-Secret") || "", ADMIN_SECRET)) return bad("Not allowed", 403);
+  // X-Forwarded-For can be made up by the caller, so there is also one limit for everyone,
+  // and both fail closed: this endpoint guards the master secret.
+  if (!(await underLimit("api-admin:all", 300, 60, true))) return bad("Too many requests", 429);
+  if (!(await underLimit(`api-admin:${clientIp(req)}`, 60, 60, true))) return bad("Too many requests", 429);
+  const given = req.headers.get("X-Admin-Secret") || "";
+  const isAdmin = !!ADMIN_SECRET && safeEqual(given, ADMIN_SECRET);
+  const isDispatcher = !isAdmin && !!DISPATCH_SECRET && safeEqual(given, DISPATCH_SECRET);
+  if (!isAdmin && !isDispatcher) return bad("Not allowed", 403);
   const actor = (req.headers.get("X-Admin-Actor") || "kivu-daily").slice(0, 120);
 
   // deno-lint-ignore no-explicit-any
@@ -60,6 +69,7 @@ Deno.serve(async (req: Request) => {
   } catch {
     return bad("Body must be JSON");
   }
+  if (isDispatcher && b?.action !== "dispatch") return bad("Not allowed", 403);
 
   try {
     switch (b.action) {

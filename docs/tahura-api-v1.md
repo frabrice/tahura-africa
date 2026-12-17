@@ -113,9 +113,14 @@ Every error has the same shape and an HTTP status:
 | 409 | `change_pending` | A guest change is waiting for payment. Pay it, or send the current guests to drop it |
 | 409 | `change_expired` | The guest change ended before it was paid. Refund the difference; the booking is unchanged |
 | 409 | `request_in_progress` | The first request with this Idempotency-Key is still running |
+| 409 | `hold_expired` | The 10-minute hold ended before `mark-paid`; the place may have gone. Make a new booking, or refund the traveler |
+| 409 | `booking_started` | The visit has started: it can no longer be changed or cancelled through the API. Contact Tahura Operations |
+| 409 | `change_window_closed` | Too close to the visit to move the date or remove guests on a paid booking: the cancellation policy applies now |
+| 403 | `reason_not_allowed` | On a paid booking only Tahura Operations can cancel for `host`, `weather`, `operations` or `payment_failed`. Use `traveler`, or ask Operations |
 | 422 | `amount_mismatch` | `mark-paid` amount is less than the booking costs |
 | 422 | `idempotency_mismatch` | The same Idempotency-Key was used with a different body |
-| 429 | `rate_limited` | Slow down. See `Retry-After` |
+| 429 | `rate_limited` | Slow down. See `Retry-After`. Limits: 120 requests a minute per key; availability 30 a minute per key |
+| 429 | `too_many_holds` | A live key may have 25 unpaid holds open at once. Pay or cancel some first |
 | 500 | `server_error` | Our fault. Retry with the **same** Idempotency-Key |
 
 `details.reason` on `not_available` is one of: `fully_booked`, `host_day_off`, `host_not_working_that_day`, `host_unavailable`, `closed_that_day`, `guide_not_working_that_day`, `in_the_past`.
@@ -372,6 +377,10 @@ Needs an `Idempotency-Key`. The body is optional:
 
 `reason_code` (v1.1) is one of `traveler` (the default), `host`, `weather`, `operations`, `payment_failed`.
 
+- On a **paid** booking you may send only `traveler`. The others refund in full at the host's expense, so only Tahura Operations uses them: ask Operations, who cancel it and send you `booking.cancelled` with the refund (`403 reason_not_allowed` otherwise). On an unpaid hold any code is fine.
+- A paid booking cannot be cancelled once the visit has started (`409 booking_started`).
+- Moving the date or removing guests on a paid booking works only while cancelling would still give 100 % back (Kivu Ride: until 24 h before the start). After that: `409 change_window_closed`.
+
 For a **paid** booking, Tahura works out the refund split and returns it in `refund`, next to `refund_due`:
 
 ```json
@@ -381,7 +390,7 @@ For a **paid** booking, Tahura works out the refund split and returns it in `ref
 ```
 
 - `percent` comes from your cancellation policy and the hours left before the start: the booking's `start_time` (v1.2), or **08:00 Kigali** that day when it has none. Kivu Ride's policy: **100 %** back 24 h or more before the start, **50 %** under 24 h, **0 %** after the start.
-- `host`, `weather`, `operations` and `payment_failed` always give **100 %**.
+- `host`, `weather`, `operations` and `payment_failed` always give **100 %** (on paid bookings, only when Tahura Operations cancels).
 - `amount_usd` and `amount_charge` are the visit refund; **Kivu Ride refunds the traveler** that amount (and its own ride under its own rules). `host_keeps_usd` is what the host (or attraction and guide) keep.
 - Tahura reverses only the refunded share of the host's payout: all of it at 100 %, none at 0 %.
 - `refund_due` is `true` when the booking was paid and `percent` is above 0.
@@ -515,11 +524,12 @@ Do all of this with a **test** key:
 4. Let a hold run out, and check you get `booking.expired`.
 5. Move a date, and check `amount_charge` did not change.
 6. Add a guest to a paid booking: pay `amount_due` with a new `payment_reference` and check `booking.updated`. Add another and let it run out: check the booking stays confirmed. Remove a guest and check `refund_due_amount`.
-7. Cancel paid bookings more than 24 h before, under 24 h before, and with `reason_code: "weather"`. Check `refund.percent` (100, 50, 100) and the amounts.
-8. Read `GET /v1/settlements` for the week and match every row to your orders.
-9. Retry each POST with the same Idempotency-Key and check nothing happens twice.
-10. Receive every webhook, check the signature, and handle a repeat.
-11. Show errors to the traveler in plain words, especially `not_available`, `change_pending` and `change_expired`.
+7. Cancel paid bookings more than 24 h before and under 24 h before. Check `refund.percent` (100, 50) and the amounts. Send `reason_code: "weather"` on a paid booking and check you get `403 reason_not_allowed`.
+8. Let a hold run out, then call `mark-paid`: check you get `409 hold_expired`, and that your app rebooks or refunds.
+9. Read `GET /v1/settlements` for the week and match every row to your orders.
+10. Retry each POST with the same Idempotency-Key and check nothing happens twice.
+11. Receive every webhook, check the signature, and handle a repeat.
+12. Show errors to the traveler in plain words, especially `not_available`, `change_pending`, `change_expired`, `hold_expired` and `change_window_closed`.
 
 Then ask Tahura Administration for a **live** key. Revoke any key that leaks, on the portal, and make a new one.
 

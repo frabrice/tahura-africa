@@ -31,6 +31,10 @@ const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 // The website's session slots, and when each starts unless the listing sets session_times.
 const SESSION_DEFAULTS: Record<string, string> = { morning: "08:00", midday: "12:00", evening: "16:00" };
 const REASON_CODES = ["traveler", "host", "weather", "operations", "payment_failed"];
+/** Reason codes that refund in full at the host's expense: on a PAID booking only Tahura Operations may use them, not the API. */
+const OPS_ONLY_PAID_CODES = ["host", "weather", "operations", "payment_failed"];
+/** Most unpaid live holds one partner may have open at once, so one key cannot block the calendar. */
+const MAX_OPEN_LIVE_HOLDS = 25;
 const E164 = /^\+[1-9]\d{7,14}$/;
 const LISTING_TYPES = ["experience", "homestay", "itinerary"];
 const ALL_TYPES = [...LISTING_TYPES, "attraction"];
@@ -124,6 +128,7 @@ async function authenticate(req: Request): Promise<Ctx> {
   // deno-lint-ignore no-explicit-any
   const partner = (key as any)?.api_partners;
   if (!key || key.revoked_at || !partner?.active) throw new ApiError(401, "unauthorized", "This API key is not valid or has been revoked");
+  if (!token.startsWith(`tah_${key.mode}_`)) throw new ApiError(401, "unauthorized", "This API key is not valid or has been revoked");
   admin.from("api_keys").update({ last_used_at: new Date().toISOString() }).eq("id", key.id).then(() => {});
   return { req, partnerId: key.partner_id, partnerName: partner.name, keyId: key.id, mode: key.mode as Mode, started: Date.now() };
 }
@@ -667,6 +672,15 @@ async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[num
   if (!quote.available) throw new ApiError(409, "not_available", "This date is not available", { reason: quote.unavailable_reason });
   if (!(draft.total_amount > 0)) throw new ApiError(422, "not_available", "This listing cannot be booked through the API (no price)");
 
+  if (ctx.mode === "live") {
+    const { count } = await admin.from("bookings").select("id", { count: "exact", head: true })
+      .eq("api_partner_id", ctx.partnerId).eq("status", "pending").eq("payment_status", "pending")
+      .gt("hold_expires_at", new Date().toISOString());
+    if ((count ?? 0) >= MAX_OPEN_LIVE_HOLDS) {
+      throw new ApiError(429, "too_many_holds", `You have ${count} unpaid holds open; pay or cancel some before holding more`);
+    }
+  }
+
   const holdUntil = new Date(Date.now() + HOLD_MINUTES * 60_000).toISOString();
   const row = {
     api_partner_id: ctx.partnerId,
@@ -814,6 +828,10 @@ async function markPaid(ctx: Ctx, id: string, b: Record<string, unknown>): Promi
     throw new ApiError(409, "booking_cancelled", booking.cancellation_reason === "Not paid within the hold time"
       ? "The hold ended before payment; make a new booking" : "This booking is cancelled");
   }
+  if (booking.hold_expires_at && Date.parse(booking.hold_expires_at) < Date.now()) {
+    // The place may already have gone to someone else (expired holds stop counting at once).
+    throw new ApiError(409, "hold_expired", "The hold ended before payment; make a new booking");
+  }
   const { expected, tolerance } = await expectedAmount(booking, currency, Number(booking.total_amount), booking.charge_total == null ? null : Number(booking.charge_total));
   if (amount + tolerance < expected) {
     throw new ApiError(422, "amount_mismatch", `The booking costs ${expected} ${currency}; ${amount} ${currency} is not enough`, { expected, currency });
@@ -856,6 +874,15 @@ async function cancelBooking(ctx: Ctx, id: string, b: Record<string, unknown>): 
   const booking = await loadBooking(ctx, id);
   if (booking.status === "cancelled") return [200, { ...bookingOut(booking, ctx), refund_due: refundDue(booking) }];
   if (booking.status === "completed") throw new ApiError(409, "booking_completed", "A completed booking cannot be cancelled");
+  if (booking.payment_status === "paid") {
+    if (startOf(booking.booking_date, booking.start_time) <= Date.now()) {
+      throw new ApiError(409, "booking_started", "A visit that has started cannot be cancelled through the API; contact Tahura Operations");
+    }
+    if (OPS_ONLY_PAID_CODES.includes(reasonCode)) {
+      throw new ApiError(403, "reason_not_allowed",
+        `Only Tahura Operations can cancel a paid booking for "${reasonCode}". Use "traveler", or ask Tahura Operations, who will cancel it and send you booking.cancelled.`);
+    }
+  }
 
   const now = new Date().toISOString();
   // deno-lint-ignore no-explicit-any
@@ -1016,6 +1043,24 @@ async function updateBooking(ctx: Ctx, id: string, b: Record<string, unknown>) {
 
   let booking = await loadBooking(ctx, id);
   if (!["pending", "confirmed"].includes(booking.status)) throw new ApiError(409, "not_changeable", `A ${booking.status} booking cannot be changed`);
+  if (startOf(booking.booking_date, booking.start_time) <= Date.now()) {
+    throw new ApiError(409, "booking_started", "This visit has started and can no longer be changed");
+  }
+  const movesDate = wantsDate && booking.booking_date !== b.date;
+  const lowersGuests = wantsGuests && (b.guests as number) < booking.guests;
+  if (booking.payment_status === "paid" && (movesDate || lowersGuests)) {
+    // Moving the date or removing guests must not get around the cancellation policy:
+    // allowed only while cancelling would still give the traveler everything back.
+    const hoursBefore = (startOf(booking.booking_date, booking.start_time) - Date.now()) / 3600_000;
+    const { data: pct, error } = await admin.rpc("fn_api_refund_percent", {
+      p_partner_id: ctx.partnerId, p_hours_before: Math.round(hoursBefore * 100) / 100, p_reason_code: "traveler",
+    });
+    if (error) throw error;
+    if (Number(pct ?? 100) < 100) {
+      throw new ApiError(409, "change_window_closed",
+        "It is too close to the visit to move the date or remove guests; the cancellation policy applies now");
+    }
+  }
 
   if (wantsDate && booking.booking_date !== b.date) {
     const listing = await loadListing(booking.item_id);
@@ -1109,6 +1154,8 @@ Deno.serve(async (req: Request) => {
     } else if (m === "GET" && a === "listings" && id && !action) {
       res = respond(200, (await loadListing(id)).out);
     } else if (m === "GET" && a === "listings" && id && action === "availability") {
+      // Each call checks up to 62 days, so it has its own, lower limit.
+      if (!(await underLimit(`api-v1:avail:${ctx.keyId}`, 30, 60))) throw new ApiError(429, "rate_limited", "Too many availability requests: the limit is 30 a minute per key");
       res = respond(200, await availabilityRange(id, url));
     } else if (m === "POST" && a === "quotes" && !id) {
       const body = await readJson(req);

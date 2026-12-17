@@ -5,7 +5,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { PortalUser } from '../../lib/auth';
 import { TransportRequestCard } from '../../components/TransportRequestCard';
 import { RecordSettlementModal } from './manage/ManageInstitutionsTab';
-import { Calendar, Users, X, Search, Car, Mail, Clock, Wallet } from 'lucide-react';
+import { Calendar, Users, X, Search, Car, Mail, Clock, Wallet, Plug, Phone, Timer } from 'lucide-react';
 
 interface OpsBooking {
   id: string;
@@ -30,6 +30,66 @@ interface OpsBooking {
   transport_requested: boolean;
   transport_id: string | null;
   created_at: string;
+  // Partner API (Kivu Ride) bookings
+  api_partner_id: string | null;
+  external_reference: string | null;
+  hold_expires_at: string | null;
+  traveler_phone: string | null;
+  charge_currency: string | null;
+  charge_total: number | null;
+  refund_percent: number | null;
+  refund_amount_usd: number | null;
+  refund_amount_charge: number | null;
+  cancelled_by: string | null;
+  cancellation_reason: string | null;
+}
+
+const BOOKING_COLS = 'id, booking_ref, traveler_name, traveler_email, booking_type, item_title, booking_date, guests, subtotal, service_fee, total_amount, status, payment_status, special_requests, host_id, guide_id, partner_id, institution_id, session, transport_requested, transport_id, created_at, api_partner_id, external_reference, hold_expires_at, traveler_phone, charge_currency, charge_total, refund_percent, refund_amount_usd, refund_amount_charge, cancelled_by, cancellation_reason';
+
+/** Where a booking came from: the Tahura site, or a partner app through the API. */
+function sourceLabel(b: Pick<OpsBooking, 'api_partner_id'>, partnerNames: Record<string, string>): string | null {
+  if (!b.api_partner_id) return null;
+  return partnerNames[b.api_partner_id] || 'Partner API';
+}
+
+const PAYMENT_STYLE: Record<string, string> = {
+  paid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+  failed: 'bg-red-50 text-red-700 border-red-200',
+  pending: 'bg-amber-50 text-amber-700 border-amber-200',
+  none: 'bg-neutral-100 text-neutral-500 border-neutral-200',
+};
+
+/** Payment pill colour: a cancelled hold that was never paid is not a warning. */
+const paymentStyle = (b: OpsBooking) =>
+  paymentLabel(b) === 'Not paid' ? PAYMENT_STYLE.none : (PAYMENT_STYLE[b.payment_status] || PAYMENT_STYLE.pending);
+
+/** Payment wording for Ops. A partner booking that is pending is a hold waiting for the partner's payment. */
+function paymentLabel(b: OpsBooking): string {
+  if (b.payment_status === 'paid') return 'Paid';
+  if (b.payment_status === 'failed') return 'Failed';
+  if (b.api_partner_id && b.status === 'cancelled') return 'Not paid';
+  if (b.api_partner_id && b.hold_expires_at) return 'On hold';
+  return 'Pending';
+}
+
+function SourcePill({ label, size = 'sm' }: { label: string; size?: 'sm' | 'md' }) {
+  return (
+    <span
+      title="Booked through the partner API"
+      className={`flex-shrink-0 inline-flex items-center gap-1 rounded-full font-sans font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 ${
+        size === 'md' ? 'text-xs px-2.5 py-1' : 'text-[10px] px-1.5 py-0.5'
+      }`}
+    >
+      <Plug className={size === 'md' ? 'w-3 h-3' : 'w-2.5 h-2.5'} /> via {label}
+    </span>
+  );
+}
+
+function money(amount: number | null, currency: string | null): string {
+  if (amount == null) return '—';
+  const c = (currency || 'USD').toUpperCase();
+  const digits = c === 'RWF' ? 0 : 2;
+  return `${Number(amount).toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })} ${c}`;
 }
 
 const STATUS_STYLE: Record<string, string> = {
@@ -105,8 +165,50 @@ function InstitutionSettlementCard({ booking, institutionId }: { booking: OpsBoo
   );
 }
 
-function BookingDetailDrawer({ booking, recipientName, recipientLabel, onClose }: {
-  booking: OpsBooking; recipientName: string | null; recipientLabel: string; onClose: () => void;
+function PartnerBookingCard({ booking, source }: { booking: OpsBooking; source: string }) {
+  const holdLeft = booking.hold_expires_at && booking.payment_status !== 'paid' && booking.status !== 'cancelled'
+    ? Math.round((new Date(booking.hold_expires_at).getTime() - Date.now()) / 60000)
+    : null;
+  const rows: { label: string; value: string; mono?: boolean }[] = [
+    { label: 'Booked through', value: source },
+    { label: `${source} reference`, value: booking.external_reference || '—', mono: true },
+    { label: 'Charged to the traveler by ' + source, value: booking.charge_total != null ? money(booking.charge_total, booking.charge_currency) : '—' },
+  ];
+  if (holdLeft != null) {
+    rows.push({ label: 'Hold', value: holdLeft > 0 ? `Expires in ${holdLeft} min if not paid` : 'Expired, waiting to be released' });
+  }
+  if (booking.status === 'cancelled') {
+    rows.push({ label: 'Cancelled by', value: booking.cancelled_by === 'partner_api' ? source : (booking.cancelled_by || '—') });
+    if (booking.cancellation_reason) rows.push({ label: 'Reason', value: booking.cancellation_reason });
+    if (booking.refund_percent != null) {
+      rows.push({
+        label: 'Refund owed by ' + source,
+        value: `${booking.refund_percent}% · ${money(booking.refund_amount_usd, 'USD')}${booking.refund_amount_charge != null && booking.charge_currency && booking.charge_currency !== 'USD' ? ` (${money(booking.refund_amount_charge, booking.charge_currency)})` : ''}`,
+      });
+    }
+  }
+  return (
+    <div>
+      <h4 className="text-xs font-semibold text-neutral-500 uppercase tracking-wide mb-3 flex items-center gap-1.5">
+        <Plug className="w-3.5 h-3.5" /> Partner booking
+      </h4>
+      <div className="border border-indigo-200 bg-indigo-50/40 rounded-xl p-4 space-y-2">
+        {rows.map(r => (
+          <div key={r.label} className="flex justify-between gap-4 text-sm">
+            <span className="text-neutral-600">{r.label}</span>
+            <span className={`text-neutral-900 text-right ${r.mono ? 'font-mono text-xs' : ''}`}>{r.value}</span>
+          </div>
+        ))}
+        <p className="text-xs text-neutral-500 pt-2 border-t border-indigo-100">
+          {source} collects the traveler's money and pays Tahura in the weekly settlement. Traveler questions go to {source} first.
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function BookingDetailDrawer({ booking, recipientName, recipientLabel, source, onClose }: {
+  booking: OpsBooking; recipientName: string | null; recipientLabel: string; source: string | null; onClose: () => void;
 }) {
   const initial = (booking.traveler_name || '?').charAt(0).toUpperCase();
 
@@ -131,18 +233,15 @@ function BookingDetailDrawer({ booking, recipientName, recipientLabel, onClose }
             <span className={`text-xs px-2.5 py-1 rounded-full font-medium ${TYPE_STYLE[booking.booking_type] || 'bg-neutral-100 text-neutral-600'}`}>
               {booking.booking_type.charAt(0).toUpperCase() + booking.booking_type.slice(1)}
             </span>
-            <span className={`text-xs px-2.5 py-1 rounded-full font-medium ${
-              booking.payment_status === 'paid' ? 'bg-emerald-50 text-emerald-700' :
-              booking.payment_status === 'failed' ? 'bg-red-50 text-red-700' :
-              'bg-amber-50 text-amber-700'
-            }`}>
-              {booking.payment_status === 'paid' ? 'Paid' : booking.payment_status.charAt(0).toUpperCase() + booking.payment_status.slice(1)}
+            <span className={`text-xs px-2.5 py-1 rounded-full font-medium border ${paymentStyle(booking)}`}>
+              {paymentLabel(booking)}
             </span>
             {booking.transport_requested && (
               <span className="flex items-center gap-1 text-xs px-2.5 py-1 rounded-full font-medium bg-teal-50 text-teal-700">
                 <Car className="w-3 h-3" /> Transport
               </span>
             )}
+            {source && <SourcePill label={source} size="md" />}
           </div>
         </div>
 
@@ -156,10 +255,18 @@ function BookingDetailDrawer({ booking, recipientName, recipientLabel, onClose }
                 </div>
                 <div className="min-w-0">
                   <p className="text-sm font-medium text-neutral-900 truncate">{booking.traveler_name}</p>
-                  <div className="flex items-center gap-1 mt-0.5">
-                    <Mail className="w-3 h-3 text-neutral-400 flex-shrink-0" />
-                    <span className="text-xs text-neutral-500 truncate">{booking.traveler_email}</span>
-                  </div>
+                  {booking.traveler_email && (
+                    <div className="flex items-center gap-1 mt-0.5">
+                      <Mail className="w-3 h-3 text-neutral-400 flex-shrink-0" />
+                      <span className="text-xs text-neutral-500 truncate">{booking.traveler_email}</span>
+                    </div>
+                  )}
+                  {booking.traveler_phone && (
+                    <div className="flex items-center gap-1 mt-0.5">
+                      <Phone className="w-3 h-3 text-neutral-400 flex-shrink-0" />
+                      <span className="text-xs text-neutral-500 truncate">{booking.traveler_phone}</span>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -228,6 +335,8 @@ function BookingDetailDrawer({ booking, recipientName, recipientLabel, onClose }
             </div>
           </div>
 
+          {source && <PartnerBookingCard booking={booking} source={source} />}
+
           {booking.booking_type === 'attraction' && booking.payment_status === 'paid' && booking.institution_id && (
             <InstitutionSettlementCard booking={booking} institutionId={booking.institution_id} />
           )}
@@ -256,6 +365,8 @@ export function BookingsPage() {
   const [loading, setLoading] = useState(true);
   const [filterStatus, setFilterStatus] = useState<'all' | 'pending' | 'confirmed' | 'completed' | 'cancelled'>('all');
   const [transportOnly, setTransportOnly] = useState(false);
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'site' | 'partner'>('all');
+  const [apiPartners, setApiPartners] = useState<Record<string, string>>({});
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<OpsBooking | null>(null);
   const [hosts, setHosts] = useState<Record<string, string>>({});
@@ -273,11 +384,18 @@ export function BookingsPage() {
     // grows past that.
     const { data } = await supabase
       .from('bookings')
-      .select('id, booking_ref, traveler_name, traveler_email, booking_type, item_title, booking_date, guests, subtotal, service_fee, total_amount, status, payment_status, special_requests, host_id, guide_id, partner_id, institution_id, session, transport_requested, transport_id, created_at')
+      .select(BOOKING_COLS)
       .order('created_at', { ascending: false })
       .limit(500);
-    const rows = data || [];
+    const rows = (data || []) as OpsBooking[];
     setBookings(rows);
+
+    // Partner names (Kivu Ride…) for bookings made through the partner API.
+    // If the lookup fails, those bookings still show as "via Partner API".
+    if (rows.some(r => r.api_partner_id)) {
+      const { data: names } = await supabase.rpc('ops_api_partner_names');
+      setApiPartners(Object.fromEntries(((names || []) as { id: string; name: string }[]).map(p => [p.id, p.name])));
+    }
 
     const hostIds = [...new Set(rows.filter(r => r.host_id).map(r => r.host_id as string))];
     const guideIds = [...new Set(rows.filter(r => r.guide_id).map(r => r.guide_id as string))];
@@ -309,9 +427,14 @@ export function BookingsPage() {
   const filtered = bookings
     .filter(b => filterStatus === 'all' || b.status === filterStatus)
     .filter(b => !transportOnly || b.transport_requested)
-    .filter(b => !searchLower || [b.booking_ref, b.traveler_name, b.item_title].some(s => s?.toLowerCase().includes(searchLower)));
+    .filter(b => sourceFilter === 'all' || (sourceFilter === 'partner' ? !!b.api_partner_id : !b.api_partner_id))
+    .filter(b => !searchLower || [b.booking_ref, b.traveler_name, b.item_title, b.external_reference, b.traveler_phone]
+      .some(s => s?.toLowerCase().includes(searchLower)));
 
   const transportCount = bookings.filter(b => b.transport_requested).length;
+  const partnerCount = bookings.filter(b => b.api_partner_id).length;
+  const partnerNamesShown = [...new Set(bookings.filter(b => b.api_partner_id).map(b => sourceLabel(b, apiPartners)))];
+  const partnerTabLabel = partnerNamesShown.length === 1 ? `via ${partnerNamesShown[0]}` : 'Partner API';
 
   return (
     <div className="space-y-6">
@@ -327,7 +450,7 @@ export function BookingsPage() {
             type="text"
             value={search}
             onChange={e => setSearch(e.target.value)}
-            placeholder="Search reference, traveler, listing…"
+            placeholder="Search reference, traveler, phone, listing…"
             className="w-full pl-9 pr-3 py-2 text-xs border border-neutral-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-neutral-200 focus:border-neutral-400"
           />
         </div>
@@ -351,6 +474,23 @@ export function BookingsPage() {
           <Car className="w-3.5 h-3.5" />
           Transport Requested ({transportCount})
         </button>
+        <div className="flex gap-1 p-1 bg-neutral-100 rounded-xl" role="group" aria-label="Where the booking came from">
+          {([
+            ['all', 'All sources'],
+            ['site', 'Tahura site'],
+            ['partner', `${partnerTabLabel} (${partnerCount})`],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              onClick={() => setSourceFilter(value)}
+              aria-pressed={sourceFilter === value}
+              className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg transition-all ${sourceFilter === value ? 'bg-white text-neutral-900 shadow-sm' : 'text-neutral-500 hover:text-neutral-700'}`}
+            >
+              {value === 'partner' && <Plug className="w-3 h-3" />}
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
 
       {loading ? (
@@ -373,13 +513,19 @@ export function BookingsPage() {
                 <th className="px-4 py-3 text-left text-xs font-medium text-neutral-500">Date</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-neutral-500">Amount</th>
                 <th className="px-4 py-3 text-left text-xs font-medium text-neutral-500">Status</th>
+                <th className="px-4 py-3 text-left text-xs font-medium text-neutral-500">Payment</th>
                 <th className="px-4 py-3 text-right text-xs font-medium text-neutral-500">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-neutral-100">
-              {filtered.map(booking => (
+              {filtered.map(booking => {
+                const source = sourceLabel(booking, apiPartners);
+                return (
                 <tr key={booking.id} onClick={() => setSelected(booking)} className="hover:bg-neutral-50 cursor-pointer">
-                  <td className="px-4 py-3 text-xs text-neutral-500 font-mono">{booking.booking_ref}</td>
+                  <td className="px-4 py-3 text-xs text-neutral-500 font-mono">
+                    <div>{booking.booking_ref}</div>
+                    {source && <div className="mt-1"><SourcePill label={source} /></div>}
+                  </td>
                   <td className="px-4 py-3 text-sm text-neutral-900">{booking.traveler_name}</td>
                   <td className="px-4 py-3 text-sm text-neutral-600">
                     <div className="flex items-center gap-2">
@@ -400,6 +546,12 @@ export function BookingsPage() {
                       {booking.status.charAt(0).toUpperCase() + booking.status.slice(1)}
                     </span>
                   </td>
+                  <td className="px-4 py-3">
+                    <span className={`inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full border ${paymentStyle(booking)}`}>
+                      {paymentLabel(booking) === 'On hold' && <Timer className="w-3 h-3" />}
+                      {paymentLabel(booking)}
+                    </span>
+                  </td>
                   <td className="px-4 py-3 text-right">
                     <button
                       onClick={() => setSelected(booking)}
@@ -409,7 +561,8 @@ export function BookingsPage() {
                     </button>
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </Card>
@@ -417,7 +570,7 @@ export function BookingsPage() {
 
       {selected && (() => {
         const { name, label } = recipientFor(selected);
-        return <BookingDetailDrawer booking={selected} recipientName={name} recipientLabel={label} onClose={() => setSelected(null)} />;
+        return <BookingDetailDrawer booking={selected} recipientName={name} recipientLabel={label} source={sourceLabel(selected, apiPartners)} onClose={() => setSelected(null)} />;
       })()}
     </div>
   );

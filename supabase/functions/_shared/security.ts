@@ -84,12 +84,15 @@ export function clientIp(req: Request): string {
   return (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || "unknown";
 }
 
-/** Counts a hit; false once the bucket is over `max` hits in `windowSeconds`. Fails open if the database is down. */
-export async function underLimit(bucket: string, max: number, windowSeconds: number): Promise<boolean> {
+/**
+ * Counts a hit; false once the bucket is over `max` hits in `windowSeconds`.
+ * Fails open if the database is down, unless `failClosed` (for endpoints that guard a secret).
+ */
+export async function underLimit(bucket: string, max: number, windowSeconds: number, failClosed = false): Promise<boolean> {
   const { data, error } = await admin.rpc("fn_rate_hit", { p_bucket: bucket, p_max: max, p_window_seconds: windowSeconds });
   if (error) {
     console.error("rate limit check failed", error.message);
-    return true;
+    return !failClosed;
   }
   return data === true;
 }
@@ -168,9 +171,11 @@ export async function loadPayableBooking(bookingId: unknown, caller: Caller):
     return { error: "booking_id is missing or not valid", status: 400 };
   }
   const { data: b } = await admin.from("bookings")
-    .select("id, booking_ref, total_amount, traveler_id, traveler_name, traveler_email, item_title, status, payment_status")
+    .select("id, booking_ref, total_amount, traveler_id, traveler_name, traveler_email, item_title, status, payment_status, api_partner_id")
     .eq("id", bookingId).maybeSingle();
   if (!b) return { error: "Booking not found", status: 404 };
+  // A partner (Kivu Ride) collects the money for its own bookings; the website must never charge for them too.
+  if (b.api_partner_id) return { error: "This booking is paid through the partner that made it", status: 409 };
   if (b.traveler_id && !caller.isService && caller.userId !== b.traveler_id) {
     return { error: "This booking belongs to another account", status: 403 };
   }

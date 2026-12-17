@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../../lib/supabase';
-import { Activity, Users, Calendar, Layers, MapPin, UserCheck, DollarSign, AlertTriangle, CheckCircle, TrendingUp } from 'lucide-react';
+import { Activity, Users, Calendar, Layers, MapPin, UserCheck, DollarSign, AlertTriangle, CheckCircle, TrendingUp, Plug } from 'lucide-react';
 
 const SLATE = '#475569';
 const SLATE_LIGHT = '#94a3b8';
@@ -16,6 +16,10 @@ interface Metrics {
   totalGuides: number;
   totalRevenue: number;
   totalCommission: number;
+  partnerBookings: number;
+  partnerPaid: number;
+  partnerHolds: number;
+  partnerLabel: string;
 }
 
 interface RecentBooking {
@@ -25,12 +29,14 @@ interface RecentBooking {
   traveler_name: string;
   created_at: string;
   status: string;
+  api_partner_id: string | null;
 }
 
 export function ControlRoomPage() {
   const [metrics, setMetrics] = useState<Metrics | null>(null);
   const [recentBookings, setRecentBookings] = useState<RecentBooking[]>([]);
   const [loading, setLoading] = useState(true);
+  const [partnerNames, setPartnerNames] = useState<Record<string, string>>({});
 
   useEffect(() => { loadData(); }, []);
 
@@ -46,21 +52,28 @@ export function ControlRoomPage() {
     // exist only as plain auth.users rows, which the client can't query
     // directly. get_traveler_count() is a SECURITY DEFINER RPC, ops-admin
     // gated, that counts them correctly.
-    const [bookingsRes, travelerCountRes, ticketsRes, listingsRes, institutionsRes, guidesRes, recentRes, ledgerRes] = await Promise.all([
-      supabase.from('bookings').select('id, total_amount, payment_status'),
+    const [bookingsRes, travelerCountRes, ticketsRes, listingsRes, institutionsRes, guidesRes, recentRes, ledgerRes, partnerNamesRes] = await Promise.all([
+      supabase.from('bookings').select('id, total_amount, payment_status, status, api_partner_id, hold_expires_at'),
       supabase.rpc('get_traveler_count'),
       supabase.from('support_tickets').select('id, status'),
       supabase.from('partner_listings').select('id, status'),
       supabase.from('institution_profiles').select('id, published'),
       supabase.from('guides').select('id'),
-      supabase.from('bookings').select('id, booking_ref, item_title, traveler_name, created_at, status').order('created_at', { ascending: false }).limit(8),
+      supabase.from('bookings').select('id, booking_ref, item_title, traveler_name, created_at, status, api_partner_id').order('created_at', { ascending: false }).limit(8),
       supabase.from('payout_ledger').select('platform_commission').eq('status', 'active'),
+      // Names of partner apps (Kivu Ride…) that book through the API. Ops-only.
+      supabase.rpc('ops_api_partner_names'),
     ]);
+    const names: Record<string, string> = Object.fromEntries(((partnerNamesRes.data || []) as { id: string; name: string }[]).map(p => [p.id, p.name]));
+    setPartnerNames(names);
 
     const bookings = bookingsRes.data || [];
     const tickets = ticketsRes.data || [];
     const listings = listingsRes.data || [];
     const institutions = institutionsRes.data || [];
+    const viaPartner = bookings.filter((b: any) => b.api_partner_id);
+    const partnersUsed = [...new Set(viaPartner.map((b: any) => names[b.api_partner_id] || 'Partner API'))];
+    const now = Date.now();
 
     setMetrics({
       totalBookings: bookings.length,
@@ -74,6 +87,11 @@ export function ControlRoomPage() {
       // Only count money actually collected, not pending/failed payments.
       totalRevenue: bookings.reduce((s: number, b: any) => s + (b.payment_status === 'paid' ? (b.total_amount || 0) : 0), 0),
       totalCommission: (ledgerRes.data || []).reduce((s: number, r: any) => s + (Number(r.platform_commission) || 0), 0),
+      partnerBookings: viaPartner.length,
+      partnerPaid: viaPartner.filter((b: any) => b.payment_status === 'paid').length,
+      partnerHolds: viaPartner.filter((b: any) => b.payment_status === 'pending' && b.status === 'pending'
+        && b.hold_expires_at && new Date(b.hold_expires_at).getTime() > now).length,
+      partnerLabel: partnersUsed.length === 1 ? partnersUsed[0] : 'partner apps',
     });
 
     setRecentBookings(recentRes.data || []);
@@ -153,6 +171,8 @@ export function ControlRoomPage() {
               { label: 'Registered Guides',     value: metrics.totalGuides },
               { label: 'Total Revenue (USD)',   value: `$${metrics.totalRevenue.toLocaleString()}` },
               { label: 'Commission Collected',  value: `$${metrics.totalCommission.toLocaleString()}` },
+              { label: `Bookings via ${metrics.partnerLabel}`, value: `${metrics.partnerBookings} (${metrics.partnerPaid} paid)` },
+              { label: `Holds waiting for ${metrics.partnerLabel}'s payment`, value: metrics.partnerHolds },
             ].map(({ label, value }) => (
               <div key={label} className="flex items-center justify-between py-2.5 border-b border-neutral-50 last:border-0">
                 <span className="text-sm text-neutral-500">{label}</span>
@@ -229,6 +249,11 @@ export function ControlRoomPage() {
                   <div className="flex-1 min-w-0">
                     <span className="text-xs font-semibold text-neutral-900 truncate block">{b.item_title}</span>
                     <span className="text-xs text-neutral-400 truncate block">{b.traveler_name}</span>
+                    {b.api_partner_id && (
+                      <span title="Booked through the partner API" className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                        <Plug className="w-2.5 h-2.5" /> via {partnerNames[b.api_partner_id] || 'Partner API'}
+                      </span>
+                    )}
                   </div>
                   <span className="px-2.5 py-1 text-[11px] font-bold rounded-full capitalize flex-shrink-0"
                     style={{ background: statusStyle.bg, color: statusStyle.text }}>
