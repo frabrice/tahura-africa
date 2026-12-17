@@ -225,14 +225,16 @@ BEGIN
                   AND (payload->'data'->>'guests')::int = 3) THEN
     v_fail := v_fail || 'a guest change should send booking.updated with the new guests'::text; END IF;
   v_n := v_n + 1;
-  IF fn_api_apply_booking_change(c1, 'KRPAY-DRY-2') <> 'applied' OR (SELECT guests FROM bookings WHERE id = b4) <> 3 THEN
+  v_txt := fn_api_apply_booking_change(c1, 'KRPAY-DRY-2');
+  IF v_txt <> 'applied' OR (SELECT guests FROM bookings WHERE id = b4) <> 3 THEN
     v_fail := v_fail || 'applying a change twice should change nothing'::text; END IF;
 
   -- An unpaid change that ran out: expired, and the booking stays as it was.
   INSERT INTO booking_changes (mode, booking_id, api_partner_id, old_guests, new_guests, new_subtotal, new_service_fee, new_total_usd, amount_usd, expires_at)
   VALUES ('live', b4, v_partner, 3, 5, 90, 9, 99, 39.6, now() - interval '1 minute') RETURNING id INTO c2;
   v_n := v_n + 1;
-  IF fn_api_apply_booking_change(c2, 'KRPAY-DRY-3') <> 'expired' OR (SELECT guests FROM bookings WHERE id = b4) <> 3
+  v_txt := fn_api_apply_booking_change(c2, 'KRPAY-DRY-3');
+  IF v_txt <> 'expired' OR (SELECT guests FROM bookings WHERE id = b4) <> 3
      OR (SELECT status FROM bookings WHERE id = b4) <> 'confirmed' THEN
     v_fail := v_fail || 'a late change should expire and leave the booking confirmed'::text; END IF;
   INSERT INTO booking_changes (mode, booking_id, api_partner_id, old_guests, new_guests, new_subtotal, new_service_fee, new_total_usd, amount_usd, expires_at)
@@ -250,8 +252,9 @@ BEGIN
   INSERT INTO booking_changes (mode, booking_id, api_partner_id, old_guests, new_guests, new_subtotal, new_service_fee, new_total_usd, amount_usd,
                                charge_currency, charge_rate, new_charge_total, amount_charge)
   VALUES ('test', sb, v_partner, 2, 1, 18, 1.8, 19.8, -19.8, 'USD', 1, 19.8, -19.8) RETURNING id INTO c1;
+  v_txt := fn_api_apply_booking_change(c1);   -- call first: an IF's parts run in no set order
   v_n := v_n + 1;
-  IF fn_api_apply_booking_change(c1) <> 'applied' OR (SELECT guests FROM api_sandbox_bookings WHERE id = sb) <> 1
+  IF v_txt <> 'applied' OR (SELECT guests FROM api_sandbox_bookings WHERE id = sb) <> 1
      OR (SELECT charge_total FROM api_sandbox_bookings WHERE id = sb) <> 19.8 THEN
     v_fail := v_fail || 'a sandbox guest change should apply to api_sandbox_bookings'::text; END IF;
   UPDATE api_sandbox_bookings SET status = 'cancelled', cancelled_by = 'partner_api', cancelled_at = now(),
