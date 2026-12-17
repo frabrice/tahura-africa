@@ -5,6 +5,7 @@ import { Button } from '../../components/Button';
 import { SideDrawer } from '../../components/SideDrawer';
 import { CreateListingForm } from '../../components/CreateListingForm';
 import { LocationPicker } from '../../components/LocationPicker';
+import { PlaceTimeFields, PlaceTimeValue, placeTimeFields } from '../../components/PlaceTimeFields';
 import { reverseGeocode } from '../../lib/geocoding';
 import { ShareButton } from '../../components/ShareButton';
 import { supabase } from '../../lib/supabase';
@@ -303,6 +304,20 @@ function ListingDetailView({ listing, onUpdate, onDelete }: { listing: Listing; 
     media: listing.media || [],
     host_id: listing.host_id,
   });
+  // Meeting point, times, duration, road notes, return point (API v1.2). All optional.
+  const [placeTime, setPlaceTime] = useState<PlaceTimeValue>(() => {
+    const l = listing as any;
+    return {
+      meeting_point: l.meeting_point ?? null,
+      start_time: l.start_time ?? null,
+      session_times: l.session_times ?? null,
+      check_in_time: l.check_in_time ?? null,
+      check_out_time: l.check_out_time ?? null,
+      duration_hours: l.duration_hours != null ? Number(l.duration_hours) : null,
+      access: l.access ?? null,
+      return_same_place: l.return_same_place ?? true,
+    };
+  });
   const [hosts, setHosts] = useState<{ id: string; name: string }[]>([]);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -395,6 +410,7 @@ function ListingDetailView({ listing, onUpdate, onDelete }: { listing: Listing; 
         details: editData.details,
         media: editData.media,
         host_id: editData.host_id,
+        ...placeTimeFields(listing.listing_type, placeTime),
         updated_at: new Date().toISOString(),
       }).eq('id', listing.id);
       if (error) throw error;
@@ -627,6 +643,12 @@ function ListingDetailView({ listing, onUpdate, onDelete }: { listing: Listing; 
                   placeholder="Search for the starting point of this listing..."
                 />
               </div>
+              <PlaceTimeFields
+                kind={listing.listing_type}
+                value={placeTime}
+                onChange={setPlaceTime}
+                frequencyType={editData.details?.frequency_type}
+              />
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1">Description</label>
                 <textarea

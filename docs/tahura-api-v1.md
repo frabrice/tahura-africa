@@ -6,6 +6,22 @@ For Kivu Ride's developers. This is how the Kivu Ride app shows Tahura experienc
 
 **Who tells the traveler:** Kivu Ride does. Tahura never emails the traveler of an API booking (hosts are told as usual).
 
+### What is new in v1.2 (18 Dec 2026)
+
+Where and when a visit happens, so you can bundle the ride. Every field is optional and may be `null`: hosts fill them in over time.
+
+| Change | Where |
+|---|---|
+| **Meeting point**: `meeting_point` {name, lat, lng, directions, source} | listings, attraction programs |
+| **Times**: `start_time`, `start_times`, `sessions` (experiences, itineraries); `check_in_time`, `check_out_time` (homestays); `start_time` = opening time (attractions); programs have their own `start_time` | listings |
+| **Duration**: `duration_hours` (experiences, itineraries; a typical visit for attractions) | listings |
+| **Road notes**: `access` {needs_4x4, vehicle_entry, notes} | listings, programs |
+| **Return point**: `return_same_place` (default `true`) | listings, programs |
+| A booking is made **for a start time**: send `start_time`, or get the listing's first one | quotes, bookings, webhooks |
+| Refund hours count to the booking's `start_time` (08:00 Kigali when it has none) | `cancel` |
+
+See [Where and when (v1.2)](#where-and-when-v12) under `GET /v1/listings`.
+
 ### What is new in v1.1 (17 Dec 2026)
 
 Every addition is optional, so v1 calls work unchanged. `amount_rwf` stays.
@@ -158,6 +174,38 @@ An attraction (museum, park, monument) looks a little different. It has:
 
 Show `image_credit` under an image when it is set.
 
+<a id="where-and-when-v12"></a>
+#### Where and when (v1.2)
+
+Every listing also returns these fields. All of them may be `null` (or empty) until the host fills them in.
+
+| Field | Experience, itinerary | Homestay | Attraction |
+|---|---|---|---|
+| `meeting_point` | where travelers meet the host | where travelers arrive | the attraction itself; `directions` = how to find the entrance |
+| `start_time` | the first start time | `null` | the opening time |
+| `start_times` | every start time a booking can pick, earliest first | `[]` | not returned |
+| `sessions` | `[{ "session": "morning", "start_time": "08:00" }, …]` when there are several a day | `[]` | not returned |
+| `check_in_time`, `check_out_time` | `null` | `"14:00"`, `"10:00"` | not returned |
+| `duration_hours` | how long it takes | `null` | a typical visit |
+| `access` | `{ "needs_4x4": true, "vehicle_entry": "gate_drop_off", "notes": "…" }` | same | same |
+| `return_same_place` | `true` (default): travelers finish where they met | same | same |
+
+```json
+"meeting_point": { "name": "Akagera south gate", "lat": -1.8834, "lng": 30.7154,
+                   "directions": "Gate 2, Akagera south entrance", "source": "meeting_point" },
+"start_time": "09:00", "start_times": ["09:00"], "sessions": [],
+"check_in_time": null, "check_out_time": null,
+"duration_hours": 3.5,
+"access": { "needs_4x4": true, "vehicle_entry": "fee", "notes": "Last 3 km on a dirt road" },
+"return_same_place": true
+```
+
+- Times are `"HH:MM"`, 24-hour, Kigali time (UTC+2).
+- `meeting_point.source`: `meeting_point` when the host set one; `listing_location` when they did not and this is the listing's own pin (`directions` is then `null`); `attraction` for an attraction.
+- `access.vehicle_entry`: `allowed` (cars can drive in), `gate_drop_off` (drop travelers at the gate), `fee` (cars pay to enter). Any part may be `null`.
+- Attraction programs (on `GET /v1/listings/{id}`) carry `start_time`, `meeting_point` (`null` = at the attraction), `access` and `return_same_place`.
+- Times are all-year: they do not change by date.
+
 ### `GET /v1/listings/{id}`
 
 One listing. For an attraction it also returns `programs` (each with `price_per_person`) and `guides`; pass their ids when you quote or book.
@@ -180,13 +228,14 @@ Prices a booking without holding anything. It uses the same rules as the Tahura 
 { "listing_id": "…", "date": "2027-01-05", "guests": 2,
   "program_ids": ["…"],   // attractions only, optional
   "guide_id": "…",         // attractions only, optional
-  "currency": "RWF"        // optional (v1.1): the charge currency, default RWF
+  "currency": "RWF",       // optional (v1.1): the charge currency, default RWF
+  "start_time": "09:00"    // optional (v1.2): see below
 }
 ```
 
 ```json
 {
-  "object": "quote", "listing_id": "…", "type": "experience", "date": "2027-01-05", "guests": 2,
+  "object": "quote", "listing_id": "…", "type": "experience", "date": "2027-01-05", "start_time": "09:00", "guests": 2,
   "duration_days": null, "available": true,
   "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3.6, "total": 39.6,
               "lines": [ { "label": "Akagera Community Beekeeping Experience × 2", "amount": 36 },
@@ -199,6 +248,14 @@ Prices a booking without holding anything. It uses the same rules as the Tahura 
 }
 ```
 
+`start_time` (optional, v1.2) is the time the booking is for, and the quote returns the one it used:
+
+- experiences and itineraries: one of the listing's `start_times`; left out, the first one. If the host has set none, any time is accepted (and left out, it is `null`);
+- homestays: the arrival time; left out, `check_in_time`;
+- attractions: with programs, one of their start times (left out, the earliest); otherwise a time within opening hours (left out, the opening time).
+
+A time that does not fit gives `400 validation_error` with `details.start_time` listing what does.
+
 Show `amount_charge.lines` to the traveler (or `amount.lines` in USD). A quote holds nothing: the rate can still change until you make the booking. Rides to and from the activity are Kivu Ride's own bookings and are priced by Kivu Ride, so `ride` is always null.
 
 ### `POST /v1/bookings` — hold the places
@@ -208,7 +265,7 @@ Needs an `Idempotency-Key`.
 ```json
 {
   "listing_id": "…", "date": "2027-01-05", "guests": 2,
-  "program_ids": [], "guide_id": null,
+  "program_ids": [], "guide_id": null, "start_time": "09:00",
   "traveler": { "name": "Aline Uwase", "phone": "+250788000000" },
   "currency": "RWF",
   "special_requests": "Vegetarian lunch",
@@ -220,6 +277,7 @@ Needs an `Idempotency-Key`.
 - Tahura never emails the traveler of an API booking: Kivu Ride is the seller and tells the traveler itself.
 - `currency` (optional, v1.1, default `RWF`) is the charge currency. Tahura fixes the price in it now, at the current rate, for the life of the booking: `amount_charge` in the response is what `mark-paid` expects.
 - `external_reference` is **your** order id. It is optional but recommended: it must be unique per partner, and you can search by it.
+- `start_time` (optional, v1.2) works as in quotes. The booking keeps it, so a date or guest change does not move it.
 - Tahura prices the booking itself. You cannot send a price.
 
 `201 Created` returns a booking:
@@ -229,7 +287,7 @@ Needs an `Idempotency-Key`.
   "id": "5d1e…", "object": "booking", "mode": "live",
   "reference": "BK-1000001", "external_reference": "KR-ORDER-88213",
   "type": "experience", "listing_id": "…", "title": "…",
-  "date": "2027-01-05", "duration_days": null, "guests": 2,
+  "date": "2027-01-05", "start_time": "09:00", "duration_days": null, "guests": 2,
   "status": "pending", "payment_status": "pending",
   "hold_expires_at": "2027-01-02T09:40:00Z",
   "amount": { "currency": "USD", "subtotal": 36, "service_fee": 3.6, "total": 39.6 },
@@ -239,7 +297,7 @@ Needs an `Idempotency-Key`.
 }
 ```
 
-If the date filled up since your quote, you get `409 not_available`. Bookings made before v1.1 have `amount_charge: null`.
+If the date filled up since your quote, you get `409 not_available`. Bookings made before v1.1 have `amount_charge: null`; bookings made before v1.2 (and website bookings) have `start_time: null`.
 
 ### `POST /v1/bookings/{id}/mark-paid` — the traveler paid Kivu Ride
 
@@ -322,7 +380,7 @@ For a **paid** booking, Tahura works out the refund split and returns it in `ref
             "amount_charge": { "currency": "RWF", "total": 25740 }, "host_keeps_usd": 17.82 }
 ```
 
-- `percent` comes from your cancellation policy and the hours left before the start (bookings have a date, not a time, so the start counts as **08:00 Kigali** that day). Kivu Ride's policy: **100 %** back 24 h or more before the start, **50 %** under 24 h, **0 %** after the start.
+- `percent` comes from your cancellation policy and the hours left before the start: the booking's `start_time` (v1.2), or **08:00 Kigali** that day when it has none. Kivu Ride's policy: **100 %** back 24 h or more before the start, **50 %** under 24 h, **0 %** after the start.
 - `host`, `weather`, `operations` and `payment_failed` always give **100 %**.
 - `amount_usd` and `amount_charge` are the visit refund; **Kivu Ride refunds the traveler** that amount (and its own ride under its own rules). `host_keeps_usd` is what the host (or attraction and guide) keep.
 - Tahura reverses only the refunded share of the host's payout: all of it at 100 %, none at 0 %.
@@ -341,7 +399,7 @@ A row is a **paid** booking that either took place in the period (date from `fro
 {
   "object": "settlement", "mode": "live", "from": "2027-01-04", "to": "2027-01-10", "generated_at": "…",
   "rows": [{
-    "booking_id": "…", "reference": "BK-1000001", "external_reference": "KR-ORDER-88213", "date": "2027-01-05",
+    "booking_id": "…", "reference": "BK-1000001", "external_reference": "KR-ORDER-88213", "date": "2027-01-05", "start_time": "09:00",
     "outcome": "completed", "cancelled_at": null, "payment_references": ["KRPAY-55120"],
     "amount_usd": 39.6, "amount_charge": { "currency": "RWF", "rate": 1300, "total": 51480 },
     "refund": null,
@@ -368,6 +426,8 @@ Tahura posts events to your HTTPS address when a booking changes, wherever the c
 | `booking.expired` | It was not paid within 10 minutes |
 
 Paying a booking sends both `booking.paid` and `booking.updated`, because the status moves to `confirmed` at the same time. A guest change sends `booking.updated` when it is applied, with the new `guests`, `amount` and `amount_charge`.
+
+`data` is the booking as `GET /v1/bookings/{id}` returns it, so it carries `start_time` (v1.2) too.
 
 `data` is the booking, with `amount_charge` and, on `booking.cancelled` of a paid booking, the `refund` split. Events from changes made outside the API (Tahura Operations, a hold running out) leave within about a minute.
 

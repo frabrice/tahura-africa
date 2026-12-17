@@ -26,7 +26,10 @@ import { settlementStatement } from "../_shared/settlements.ts";
 // ===========================================================================
 
 const HOLD_MINUTES = 10;
-const START_HOUR_KIGALI = 8;   // bookings have a date, not a time: refunds count hours to 08:00 Kigali that day
+const START_HOUR_KIGALI = 8;   // a booking with no start_time: refunds count hours to 08:00 Kigali that day
+const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
+// The website's session slots, and when each starts unless the listing sets session_times.
+const SESSION_DEFAULTS: Record<string, string> = { morning: "08:00", midday: "12:00", evening: "16:00" };
 const REASON_CODES = ["traveler", "host", "weather", "operations", "payment_failed"];
 const E164 = /^\+[1-9]\d{7,14}$/;
 const LISTING_TYPES = ["experience", "homestay", "itinerary"];
@@ -103,7 +106,9 @@ async function storedRate(b: { charge_currency?: string | null; charge_rate?: nu
 }
 
 const minorOf = (amount: number, minorUnits: number) => Math.round(Number((amount * 10 ** minorUnits).toFixed(6)));
-const startOf = (date: string) => Date.parse(`${date}T${String(START_HOUR_KIGALI - 2).padStart(2, "0")}:00:00Z`);
+/** When the visit starts, Kigali time (UTC+2): the booking's start_time, else 08:00. */
+const startOf = (date: string, time?: string | null) =>
+  Date.parse(`${date}T${HHMM.test(time || "") ? time : `${String(START_HOUR_KIGALI).padStart(2, "0")}:00`}:00+02:00`);
 
 // ---------------------------------------------------------------------------
 // Authentication, limits, logging
@@ -196,6 +201,72 @@ function listingOut(l: any) {
     price: { currency: "USD", base_price: Number(l.pricing?.base_price || 0), per: "person" },
     host: l.partner_hosts ? { id: l.partner_hosts.id, name: l.partner_hosts.name, photo: l.partner_hosts.profile_picture || null } : null,
     image_credit: l.image_credit ?? null,
+    // v1.2: where and when, for bundling a ride
+    meeting_point: meetingPointOf(l),
+    start_time: l.listing_type === "homestay" ? null : (startTimesOf(l)[0] ?? null),
+    start_times: l.listing_type === "homestay" ? [] : startTimesOf(l),
+    sessions: l.listing_type === "homestay" ? [] : sessionsOf(l),
+    check_in_time: l.listing_type === "homestay" ? (l.check_in_time ?? null) : null,
+    check_out_time: l.listing_type === "homestay" ? (l.check_out_time ?? null) : null,
+    duration_hours: l.listing_type === "homestay" ? null : numOrNull(l.duration_hours),
+    access: accessOut(l.access),
+    return_same_place: l.return_same_place ?? true,
+  };
+}
+
+// deno-lint-ignore no-explicit-any
+const numOrNull = (v: any) => (v == null ? null : Number(v));
+const hhmm = (v: unknown) => (typeof v === "string" && HHMM.test(v.slice(0, 5)) ? v.slice(0, 5) : null);
+
+// deno-lint-ignore no-explicit-any
+function accessOut(a: any) {
+  if (!a || typeof a !== "object") return null;
+  return { needs_4x4: typeof a.needs_4x4 === "boolean" ? a.needs_4x4 : null, vehicle_entry: a.vehicle_entry ?? null, notes: a.notes || null };
+}
+
+/** The set meeting point; else the listing's own pin, marked as such. */
+// deno-lint-ignore no-explicit-any
+function meetingPointOf(l: any) {
+  const m = l.meeting_point;
+  if (m && typeof m.lat === "number" && typeof m.lng === "number") {
+    return { name: m.name || null, lat: m.lat, lng: m.lng, directions: m.directions || null, source: "meeting_point" };
+  }
+  const c = l.location?.coordinates;
+  if (c && typeof c.lat === "number" && typeof c.lng === "number") {
+    return { name: l.location?.name || null, lat: c.lat, lng: c.lng, directions: null, source: "listing_location" };
+  }
+  return null;
+}
+
+/** Experiences with several sessions a day (the website's morning / midday / evening). */
+// deno-lint-ignore no-explicit-any
+function sessionsOf(l: any): { session: string; start_time: string }[] {
+  const f = l.details?.frequency_type;
+  const slots = f === "three_daily" ? ["morning", "midday", "evening"] : f === "twice_daily" ? ["morning", "evening"] : [];
+  return slots.map((s) => ({ session: s, start_time: hhmm(l.session_times?.[s]) ?? SESSION_DEFAULTS[s] }));
+}
+
+/** The start times a booking can pick, earliest first. Empty: the host has not set one. */
+// deno-lint-ignore no-explicit-any
+function startTimesOf(l: any): string[] {
+  const sessions = sessionsOf(l);
+  if (sessions.length) return [...new Set(sessions.map((s) => s.start_time))].sort();
+  const t = hhmm(l.start_time);
+  return t ? [t] : [];
+}
+
+// deno-lint-ignore no-explicit-any
+function programOut(p: any) {
+  return {
+    id: p.id, title: p.title, description: p.description, duration_hours: p.duration_hours,
+    max_participants: p.max_participants, price_per_person: Number(p.price_per_person || 0),
+    start_time: hhmm(p.start_time),
+    // null: the program meets at the attraction itself
+    meeting_point: p.meeting_point && typeof p.meeting_point.lat === "number"
+      ? { name: p.meeting_point.name || null, lat: p.meeting_point.lat, lng: p.meeting_point.lng, directions: p.meeting_point.directions || null, source: "meeting_point" }
+      : null,
+    access: accessOut(p.access),
+    return_same_place: p.return_same_place ?? true,
   };
 }
 
@@ -213,17 +284,23 @@ function attractionOut(a: any, programs: any[] = [], guides: any[] = []) {
     opening: { opens: a.opening_time, closes: a.closing_time, closed_days: a.closed_days ?? [], visiting_hours: a.visiting_hours },
     price: { currency: "USD", entry_fee: a.entry_fee_is_free ? 0 : Number(a.entry_fee_amount || 0), per: "person" },
     daily_capacity: a.daily_capacity ?? null,
-    programs: programs.map((p) => ({
-      id: p.id, title: p.title, description: p.description, duration_hours: p.duration_hours,
-      max_participants: p.max_participants, price_per_person: Number(p.price_per_person || 0),
-    })),
+    programs: programs.map(programOut),
     guides: guides.map((g) => ({ id: g.id, name: g.name, photo: g.profile_picture || null, languages: g.languages ?? [] })),
     image_credit: a.image_credit ?? null,
+    // v1.2: where and when, for bundling a ride
+    meeting_point: a.location_lat != null && a.location_lng != null
+      ? { name: a.location || null, lat: Number(a.location_lat), lng: Number(a.location_lng), directions: a.meeting_directions || null, source: "attraction" }
+      : null,
+    start_time: hhmm(a.opening_time),
+    duration_hours: numOrNull(a.duration_hours),
+    access: accessOut(a.access),
+    return_same_place: a.return_same_place ?? true,
   };
 }
 
-const LISTING_COLS = "id, listing_type, title, description, location, media, tags, whats_included, what_to_bring, duration_days, group_size_min, group_size_max, pricing, image_credit, host_id, partner_id, status, is_flagged, partner_hosts!partner_listings_host_id_fkey(id, name, profile_picture)";
-const ATTRACTION_COLS = "portal_user_id, name, tagline, description, location, location_lat, location_lng, cover_image, images, opening_time, closing_time, closed_days, visiting_hours, entry_fee_amount, entry_fee_is_free, daily_capacity, image_credit, published, is_flagged";
+const LISTING_COLS = "id, listing_type, title, description, location, media, tags, whats_included, what_to_bring, duration_days, group_size_min, group_size_max, pricing, image_credit, host_id, partner_id, status, is_flagged, details, meeting_point, start_time, session_times, check_in_time, check_out_time, duration_hours, access, return_same_place, partner_hosts!partner_listings_host_id_fkey(id, name, profile_picture)";
+const ATTRACTION_COLS = "portal_user_id, name, tagline, description, location, location_lat, location_lng, cover_image, images, opening_time, closing_time, closed_days, visiting_hours, entry_fee_amount, entry_fee_is_free, daily_capacity, image_credit, published, is_flagged, meeting_directions, duration_hours, access, return_same_place";
+const PROGRAM_COLS = "id, title, description, duration_hours, max_participants, price_per_person, start_time, meeting_point, access, return_same_place";
 
 async function listListings(url: URL) {
   const type = url.searchParams.get("type") || "all";
@@ -265,7 +342,7 @@ async function loadListing(id: string) {
   const { data: a } = await admin.from("institution_profiles").select(ATTRACTION_COLS).eq("portal_user_id", id).maybeSingle();
   if (a && a.published && !a.is_flagged) {
     const [{ data: programs }, { data: guides }] = await Promise.all([
-      admin.from("programs").select("id, title, description, duration_hours, max_participants, price_per_person").eq("portal_user_id", id).eq("active", true),
+      admin.from("programs").select(PROGRAM_COLS).eq("portal_user_id", id).eq("active", true),
       admin.from("guides").select("id, name, profile_picture, languages").eq("portal_user_id", id),
     ]);
     return { kind: "attraction" as const, row: a, out: attractionOut(a, programs || [], guides || []) };
@@ -283,6 +360,8 @@ interface QuoteInput {
   duration_days?: number | null;
   program_ids?: string[];
   guide_id?: string | null;
+  /** v1.2: "HH:MM", Kigali time. Optional: the listing's first start time when left out. */
+  start_time?: string | null;
 }
 
 function readQuoteInput(b: Record<string, unknown>): QuoteInput {
@@ -294,10 +373,12 @@ function readQuoteInput(b: Record<string, unknown>): QuoteInput {
   if (b.duration_days != null && (!Number.isInteger(b.duration_days) || (b.duration_days as number) < 1 || (b.duration_days as number) > 60)) errors.duration_days = "a whole number from 1 to 60";
   if (b.program_ids != null && (!Array.isArray(b.program_ids) || b.program_ids.length > 10 || !b.program_ids.every(isUuid))) errors.program_ids = "a list of up to 10 program ids";
   if (b.guide_id != null && !isUuid(b.guide_id)) errors.guide_id = "a guide id";
+  if (b.start_time != null && (typeof b.start_time !== "string" || !HHMM.test(b.start_time))) errors.start_time = "HH:MM, 24-hour Kigali time, e.g. 09:00";
   if (Object.keys(errors).length) throw new ApiError(400, "validation_error", "Some fields are missing or not valid", errors);
   return {
     listing_id: b.listing_id as string, date: b.date as string, guests: b.guests as number,
     duration_days: (b.duration_days as number) ?? null, program_ids: (b.program_ids as string[]) ?? [], guide_id: (b.guide_id as string) ?? null,
+    start_time: (b.start_time as string) ?? null,
   };
 }
 
@@ -311,6 +392,8 @@ interface PriceOptions {
   rate?: Pick<ExchangeRate, "currency" | "per_usd" | "minor_units">;
   /** Guest change on an existing booking: check capacity for these extra guests only. */
   extraGuests?: number;
+  /** Keep input.start_time as it is (an existing booking), without checking it against today's listing. */
+  keepStartTime?: boolean;
 }
 
 async function price(input: QuoteInput, opts: PriceOptions = {}) {
@@ -372,6 +455,9 @@ async function price(input: QuoteInput, opts: PriceOptions = {}) {
     serviceFee = round2(subtotal * rate);
   }
   if (serviceFee) lines.push({ label: "Service fee", amount: serviceFee });
+  const startTime = opts.keepStartTime ? (input.start_time ?? null) : await resolveStartTime(listing, input, draft.program_rows);
+  draft.start_time = startTime;
+  draft.session = listing.kind === "listing" ? (sessionsOf(listing.row).find((s) => s.start_time === startTime)?.session ?? null) : null;
   const total = round2(subtotal + serviceFee);
   const rwfRate = await usdToRwf();
   const charge = toCharge(lines, opts.rate ?? { currency: "RWF", per_usd: rwfRate, minor_units: 0 });
@@ -391,6 +477,7 @@ async function price(input: QuoteInput, opts: PriceOptions = {}) {
       listing_id: input.listing_id,
       type: draft.booking_type,
       date: input.date,
+      start_time: startTime,
       guests: input.guests,
       duration_days: input.duration_days,
       available: availability.available,
@@ -401,6 +488,36 @@ async function price(input: QuoteInput, opts: PriceOptions = {}) {
       ride: null, // rides are Kivu Ride bookings, priced by Kivu Ride
     },
   };
+}
+
+/**
+ * The time the booking is for. Experiences: one of the listing's start times (the first by default; any
+ * time if the host has set none). Homestays: the arrival time, check-in by default. Attractions: one of the
+ * chosen programs' start times, or a time within opening hours (opening time by default).
+ */
+// deno-lint-ignore no-explicit-any
+async function resolveStartTime(listing: { kind: "listing" | "attraction"; row: any }, input: QuoteInput, programRows: { program_id: string }[]) {
+  const asked = input.start_time ?? null;
+  const bad = (msg: string) => new ApiError(400, "validation_error", "Some fields are missing or not valid", { start_time: msg });
+  if (listing.kind === "listing") {
+    const l = listing.row;
+    if (l.listing_type === "homestay") return asked ?? hhmm(l.check_in_time);
+    const choices = startTimesOf(l);
+    if (asked && choices.length && !choices.includes(asked)) throw bad(`one of: ${choices.join(", ")}`);
+    return asked ?? choices[0] ?? null;
+  }
+  const a = listing.row;
+  if (programRows.length) {
+    const { data } = await admin.from("programs").select("start_time").in("id", programRows.map((p) => p.program_id));
+    const choices = [...new Set((data || []).map((p) => hhmm(p.start_time)).filter((t): t is string => !!t))].sort();
+    if (choices.length) {
+      if (asked && !choices.includes(asked)) throw bad(`one of the programs' start times: ${choices.join(", ")}`);
+      return asked ?? choices[0];
+    }
+  }
+  const opens = hhmm(a.opening_time), closes = hhmm(a.closing_time);
+  if (asked && opens && closes && (asked < opens || asked >= closes)) throw bad(`within opening hours, ${opens} to ${closes}`);
+  return asked ?? opens;
 }
 
 // deno-lint-ignore no-explicit-any
@@ -465,7 +582,7 @@ async function availabilityRange(id: string, url: URL) {
 // Bookings
 // ---------------------------------------------------------------------------
 const table = (ctx: Ctx) => ctx.mode === "test" ? "api_sandbox_bookings" : "bookings";
-const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, cancelled_at, created_at, updated_at, api_partner_id, guide_id, charge_currency, charge_rate, charge_total, charge_lines, refund_percent, refund_reason_code, refund_amount_usd, refund_amount_charge, refund_host_keeps_usd";
+const BOOKING_COLS = "id, booking_ref, external_reference, booking_type, item_id, item_title, booking_date, start_time, duration_days, guests, status, payment_status, hold_expires_at, subtotal, service_fee, total_amount, cancellation_reason, cancelled_at, created_at, updated_at, api_partner_id, guide_id, charge_currency, charge_rate, charge_total, charge_lines, refund_percent, refund_reason_code, refund_amount_usd, refund_amount_charge, refund_host_keeps_usd";
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // deno-lint-ignore no-explicit-any
@@ -508,6 +625,7 @@ function bookingOut(b: Row, ctx: Ctx) {
     listing_id: b.item_id,
     title: b.item_title,
     date: b.booking_date,
+    start_time: b.start_time ?? null,
     duration_days: b.duration_days ?? null,
     guests: b.guests,
     status: b.status,
@@ -561,6 +679,7 @@ async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[num
     institution_id: draft.institution_id,
     partner_id: draft.partner_id,
     booking_date: draft.booking_date,
+    start_time: draft.start_time,
     duration_days: draft.duration_days,
     guests: draft.guests,
     traveler_name: name,
@@ -593,6 +712,7 @@ async function createBooking(ctx: Ctx, b: Record<string, unknown>): Promise<[num
       guide_name: draft.guide_name,
       entry_fee_amount: draft.entry_fee_amount,
       tip_amount: draft.tip_amount,
+      session: draft.session,
       traveler_profile_picture: "",
     }).select(BOOKING_COLS).single();
     if (error) throw conflictOr(error);
@@ -747,7 +867,7 @@ async function cancelBooking(ctx: Ctx, id: string, b: Record<string, unknown>): 
     updated_at: now,
   };
   if (booking.payment_status === "paid") {
-    const hoursBefore = (startOf(booking.booking_date) - Date.now()) / 3600_000;
+    const hoursBefore = (startOf(booking.booking_date, booking.start_time) - Date.now()) / 3600_000;
     const { data: pctRaw, error } = await admin.rpc("fn_api_refund_percent", {
       p_partner_id: ctx.partnerId, p_hours_before: Math.round(hoursBefore * 100) / 100, p_reason_code: reasonCode,
     });
@@ -850,8 +970,8 @@ async function changeGuests(ctx: Ctx, booking: Row, guests: number) {
   // Priced like a new booking, converted at the rate fixed when the booking was held.
   const { draft, quote, charge } = await price({
     listing_id: booking.item_id, date: booking.booking_date, guests, duration_days: booking.duration_days,
-    program_ids: programIds, guide_id: booking.guide_id,
-  }, { rate: rate ?? undefined, extraGuests: guests - booking.guests });
+    program_ids: programIds, guide_id: booking.guide_id, start_time: booking.start_time ?? null,
+  }, { rate: rate ?? undefined, extraGuests: guests - booking.guests, keepStartTime: true });
   if (!quote.available) throw new ApiError(409, "not_available", "There is no room for more guests that day", { reason: quote.unavailable_reason });
 
   const diffUsd = round2(draft.total_amount - Number(booking.total_amount));

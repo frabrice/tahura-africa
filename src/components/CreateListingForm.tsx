@@ -6,6 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useToast } from './Toast';
 import { PortalUser } from '../lib/auth';
 import { LocationPicker } from './LocationPicker';
+import { PlaceTimeFields, PlaceTimeValue, placeTimeFields } from './PlaceTimeFields';
 import { compressImage } from '../lib/imageCompression';
 import { reverseGeocode } from '../lib/geocoding';
 
@@ -119,6 +120,18 @@ export function CreateListingForm({ onComplete, onCancel, partnerId, hostSubmiss
     host_id: null,
     itinerary_days: [],
   });
+
+  // Meeting point, times, duration, road notes, return point (API v1.2). All optional.
+  const [placeTime, setPlaceTime] = useState<PlaceTimeValue>(() => ({
+    meeting_point: existingListing?.meeting_point ?? null,
+    start_time: existingListing?.start_time ?? null,
+    session_times: existingListing?.session_times ?? null,
+    check_in_time: existingListing?.check_in_time ?? null,
+    check_out_time: existingListing?.check_out_time ?? null,
+    duration_hours: existingListing?.duration_hours != null ? Number(existingListing.duration_hours) : null,
+    access: existingListing?.access ?? null,
+    return_same_place: existingListing?.return_same_place ?? true,
+  }));
 
   const [uploadingImages, setUploadingImages] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
@@ -262,6 +275,7 @@ export function CreateListingForm({ onComplete, onCancel, partnerId, hostSubmiss
         what_to_bring: listingData.what_to_bring,
         tags: listingData.tags,
         ...(listingData.listing_type === 'itinerary' && { itinerary_days: listingData.itinerary_days }),
+        ...(listingData.listing_type ? placeTimeFields(listingData.listing_type, placeTime) : {}),
       };
 
       // A listing can never be 'active' without a host (enforced at the DB
@@ -497,6 +511,15 @@ export function CreateListingForm({ onComplete, onCancel, partnerId, hostSubmiss
               />
               <p className="text-[11px] text-neutral-400 mt-1">This is where travelers get picked up/dropped off if they add transport.</p>
             </div>
+
+            {listingData.listing_type && (
+              <PlaceTimeFields
+                kind={listingData.listing_type}
+                value={placeTime}
+                onChange={setPlaceTime}
+                frequencyType={listingData.details.frequency_type}
+              />
+            )}
           </div>
         )}
 

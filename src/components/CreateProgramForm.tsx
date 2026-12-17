@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { X, ChevronRight, Check, FileText, List, Backpack, Image as ImageIcon, Users, Upload } from 'lucide-react';
 import { supabase } from '../lib/supabase';
 import { compressImage } from '../lib/imageCompression';
+import { PlaceTimeFields, PlaceTimeValue, placeTimeFields } from './PlaceTimeFields';
 
 interface Guide {
   id: string;
@@ -63,6 +64,8 @@ export function CreateProgramForm({ onClose, onSuccess, portalUserId }: CreatePr
   const [guides, setGuides] = useState<Guide[]>([]);
   const [loadingGuides, setLoadingGuides] = useState(false);
   const [uploadingImages, setUploadingImages] = useState(false);
+  // Start time, and a meeting point only if it is not the attraction itself (API v1.2). Optional.
+  const [placeTime, setPlaceTime] = useState<PlaceTimeValue>({ return_same_place: true });
 
   const [formData, setFormData] = useState({
     title: '',
@@ -199,6 +202,7 @@ export function CreateProgramForm({ onClose, onSuccess, portalUserId }: CreatePr
           what_included: formData.what_included,
           what_to_bring: formData.what_to_bring,
           images: formData.images,
+          ...placeTimeFields('program', placeTime),
           active: true,
         })
         .select()
@@ -312,6 +316,7 @@ export function CreateProgramForm({ onClose, onSuccess, portalUserId }: CreatePr
                   />
                 </div>
               </div>
+              <PlaceTimeFields kind="program" value={placeTime} onChange={setPlaceTime} />
               <div>
                 <label className="block text-xs font-medium text-neutral-700 mb-1.5">Pricing</label>
                 <div className="flex gap-2 mb-2">

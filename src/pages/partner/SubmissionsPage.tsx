@@ -20,6 +20,15 @@ interface Submission {
   what_to_bring: string[];
   tags: string[];
   itinerary_days: any;
+  // v1.2 place and time
+  meeting_point?: any;
+  start_time?: string | null;
+  session_times?: any;
+  check_in_time?: string | null;
+  check_out_time?: string | null;
+  duration_hours?: number | null;
+  access?: any;
+  return_same_place?: boolean;
   status: 'pending_review' | 'approved' | 'rejected';
   rejection_reason: string | null;
   created_at: string;
@@ -84,6 +93,15 @@ export function SubmissionsPage() {
         whats_included: submission.whats_included,
         what_to_bring: submission.what_to_bring,
         tags: submission.tags,
+        // v1.2 place and time, as the host entered them
+        meeting_point: submission.meeting_point ?? null,
+        start_time: submission.start_time ?? null,
+        session_times: submission.session_times ?? null,
+        check_in_time: submission.check_in_time ?? null,
+        check_out_time: submission.check_out_time ?? null,
+        duration_hours: submission.duration_hours ?? null,
+        access: submission.access ?? null,
+        return_same_place: submission.return_same_place ?? true,
         status: 'active',
         ...(submission.listing_type === 'itinerary' && { itinerary_days: submission.itinerary_days }),
       }).select('id').single();

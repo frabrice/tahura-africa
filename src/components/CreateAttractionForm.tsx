@@ -7,6 +7,7 @@ import { useToast } from './Toast';
 import { Field, TextInput, TextArea, PhoneInput } from './FormControls';
 import { CreateProgramForm } from './CreateProgramForm';
 import { LocationPicker, PickedLocation } from './LocationPicker';
+import { PlaceTimeFields, PlaceTimeValue, placeTimeFields } from './PlaceTimeFields';
 import { compressImage } from '../lib/imageCompression';
 
 interface CreateAttractionFormProps {
@@ -107,6 +108,8 @@ export function CreateAttractionForm({ onComplete, onCancel, existingInstitution
   const [openingTime, setOpeningTime] = useState('08:00');
   const [closingTime, setClosingTime] = useState('18:00');
   const [dailyCapacity, setDailyCapacity] = useState('500');
+  // Entrance directions, a typical visit, road notes, return point (API v1.2). Optional.
+  const [placeTime, setPlaceTime] = useState<PlaceTimeValue>({ return_same_place: true });
   const [guidelines, setGuidelines] = useState<string[]>([]);
   const [phone, setPhone] = useState('');
   const [email, setEmail] = useState('');
@@ -140,6 +143,12 @@ export function CreateAttractionForm({ onComplete, onCancel, existingInstitution
         setOpeningTime(profile.opening_time || '08:00');
         setClosingTime(profile.closing_time || '18:00');
         setDailyCapacity(profile.daily_capacity ? String(profile.daily_capacity) : '500');
+        setPlaceTime({
+          meeting_directions: profile.meeting_directions ?? null,
+          duration_hours: profile.duration_hours != null ? Number(profile.duration_hours) : null,
+          access: profile.access ?? null,
+          return_same_place: profile.return_same_place ?? true,
+        });
         setGuidelines(profile.guidelines || []);
         setPhone(profile.phone || userRes.data?.phone || '');
         setEmail(profile.email || '');
@@ -240,6 +249,7 @@ export function CreateAttractionForm({ onComplete, onCancel, existingInstitution
       email: email.trim(),
       location_lat: coordinates?.lat ?? null,
       location_lng: coordinates?.lng ?? null,
+      ...placeTimeFields('attraction', placeTime),
     };
 
     if (isEditing && institutionId && profileId) {
@@ -460,6 +470,8 @@ export function CreateAttractionForm({ onComplete, onCancel, existingInstitution
               </Field>
             </div>
           </div>
+
+          <PlaceTimeFields kind="attraction" value={placeTime} onChange={setPlaceTime} />
 
           <GuidelinesInput values={guidelines} onChange={setGuidelines} />
 
